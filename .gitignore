@@ -4,3 +4,5 @@ telegram.json
 telegram-surfaces.json
 node_modules/
 telegram-anexos/
+docs/superpowers/
+docs/verification-*.md

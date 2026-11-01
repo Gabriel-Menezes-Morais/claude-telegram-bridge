@@ -6,6 +6,12 @@ import { tmpdir, homedir } from "node:os";
 import { execFile } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { createServer } from "node:net";
+import { pathToFileURL } from "node:url";
+import { sendFile, downloadFile, telegramUrl } from "./files.mjs";
+import { discoverSessions, buildResumeCommand } from "./sessions.mjs";
+import { createPanel } from "./panel.mjs";
+import { createTaskTracker } from "./tracking.mjs";
+import { recordSentFile } from "./catalog.mjs";
 
 const HOME = homedir().split(String.fromCharCode(92)).join("/");
 const CONFIG = process.env.CLAUDE_TG_CONFIG || `${HOME}/.claude/telegram.json`;
@@ -47,29 +53,45 @@ const fetchRetry = async (url, opts = {}, tries = 4) => {
       const body = as === "json" ? await r.json() : as === "blob" ? await r.blob() : await r.text();
       return { ok: r.ok, status: r.status, body };
     } catch (e) { last = e; log(`rede falhou (${i + 1}/${tries}) ${host}: ${e.cause?.code || e.message}`); }
-    await new Promise((r) => setTimeout(r, 700 * (i + 1)));
+    if(i+1<tries)await new Promise((r) => setTimeout(r, 700 * (i + 1)));
   }
   throw last;
 };
 
-const api = (m, body) => fetchRetry(`https://api.telegram.org/bot${cfg.botToken}/${m}`, {
+const api = async (m, body, options = {}) => {
+  const response = await fetchRetry(telegramUrl(cfg, m), {
   // long-poll precisa de folga; o resto falha rapido
-  timeoutMs: m === "getUpdates" ? 45000 : 8000,
+  timeoutMs: options.timeoutMs ?? (m === "getUpdates" ? 45000 : 8000),
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-}).then((r) => r.json());
+    as: "json",
+  }, options.tries ?? 4);
+  if (!response.ok || !response.body?.ok) throw new Error(`Telegram ${m}: ${response.body?.description || response.status}`);
+  return response.body;
+};
 
 const reply = async (text) => {
   if (text.length > 3800) {
-    try { await sendDocument("resposta.md", text, text.slice(0, 200) + " ..."); return { ok: true }; } catch {}
+    await sendDocument("resposta.md", text, text.slice(0, 200) + " ..."); return { ok: true };
   }
   const r = await api("sendMessage", { chat_id: cfg.chatId, text: text.slice(0, 3800) });
   log(r?.ok ? `reply enviado msg_id=${r.result?.message_id}: ${text.slice(0, 60)}` : `reply falhou: ${r?.description || "sem resposta"}`);
   return r;
 };
 
-const wmux = (args) => new Promise((res) => {
-  execFile(process.execPath, [WMUX_JS, ...args], { windowsHide: true }, (err, out, errOut) => {
-    if (err) log(`wmux erro ${args[0]}: ${errOut || err.message}`);
+// A failed progress/receipt message must not abort or repeat terminal work.
+const notify = async (text) => {
+  try { await reply(text); }
+  catch (error) { log(`aviso Telegram falhou: ${error.message}`); }
+};
+
+const wmux = (args) => new Promise((res, reject) => {
+  execFile(process.execPath, [WMUX_JS, ...args], { windowsHide: true, timeout: 20000, maxBuffer: 4e6 }, (err, out, errOut) => {
+    if (err) {
+      const detail = String(errOut || err.code || "comando falhou").trim();
+      log(`wmux erro ${args[0]}: ${detail}`);
+      reject(new Error(`wmux ${args[0]}: ${detail}`));
+      return;
+    }
     res(String(out || ""));
   });
 });
@@ -98,11 +120,11 @@ const waitReady = async (surface, seconds = 90) => {
   return false;
 };
 
-const registerSurface = (surface, label, agentId, agent = "claude") => {
+const registerSurface = (surface, label, agentId, agent = "claude", extra = {}) => {
   const short = surface.replace(/^surf-/, "").slice(0, 8);
   try {
     const map = existsSync(SURFACES_W) ? JSON.parse(readFileSync(SURFACES_W, "utf8")) : {};
-    map[short] = { surface, label, agentId, agent, at: Date.now() };
+    map[short] = { ...map[short], surface, label, ...(agentId ? { agentId } : {}), agent, at: Date.now(), ...extra };
     writeFileSync(SURFACES_W, JSON.stringify(map, null, 2));
   } catch {}
   return short;
@@ -127,8 +149,8 @@ const spawnAgent = async (arg, cli = "claude") => {
   try { ids = JSON.parse(out); } catch { await reply(`Nao consegui abrir o terminal em ${cwd}.`); return; }
 
   const label = cwd.split(/[\/]/).filter(Boolean).pop() || "claude";
-  const short = registerSurface(ids.surfaceId, label, ids.agentId, cli);
-  await reply(`Abrindo ${cli}${flagsFor(cli)} em ${label} [s:${short}]. Mando a tarefa quando ele subir.`);
+  const short = registerSurface(ids.surfaceId, label, ids.agentId, cli, { cwd });
+  await notify(`Abrindo ${cli} em ${label} [s:${short}]. Mando a tarefa quando ele subir.`);
 
   if (cli === "claude") {
     const ready = await waitReady(ids.surfaceId);
@@ -139,17 +161,19 @@ const spawnAgent = async (arg, cli = "claude") => {
     await new Promise((r) => setTimeout(r, (cfg.bootSeconds ?? 15) * 1000));
   }
 
-  await wmux(["send", "--surface", ids.surfaceId, task]);
-  await new Promise((r) => setTimeout(r, 400));
-  await wmux(["send-key", "enter", "--surface", ids.surfaceId]);
+  await submitTracked({key:short,surface:ids.surfaceId,label,agent:cli,cwd},task);
   log(`novo agente ${label} [${short}]: ${task.slice(0, 80)}`);
-  await reply(`Tarefa enviada para ${label} [s:${short}].`);
+  await notify(`Tarefa enviada para ${label} [s:${short}].`);
 };
 
 const HELP = [
   "Comandos:",
   "/status  - painel: quem roda, quem espera voce, ultima linha",
-  "/panes  - lista os terminais e ids",
+  "/panes  - somente agentes ativos e ids",
+  "/sessoes [claude|codex] [filtro]  - escolher conversa salva",
+  "/resume [agente] <id>  - retomar a conversa exata",
+  "/arquivo s:<id> <caminho>  - receber um arquivo do projeto",
+  "/enviar s:<id>  - enviar um rascunho que ficou no terminal",
   "/parar s:<id>  - manda Esc, interrompe sem matar",
   "/diff s:<id> [arquivo]  - o que o agente mudou de verdade",
   "/tela s:<id>  - ultimas 25 linhas do pane",
@@ -270,65 +294,69 @@ const transcribe = async (fileId) => {
 };
 
 
-const QUEUE = `${HOME}/.claude/telegram-queue.json`;
-const readQueue = () => { try { return existsSync(QUEUE) ? JSON.parse(readFileSync(QUEUE, "utf8")) : []; } catch { return []; } };
-const writeQueue = (q) => { try { writeFileSync(QUEUE, JSON.stringify(q, null, 2)); } catch {} };
+// Serialize writes to each terminal without holding messages until a turn ends.
+const deliveries = new Map();
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const telegramPrompt = (body, key, marker = "") => `${body}\n\n[Canal Telegram s:${key}${marker ? ` ${marker}` : ""}. Se precisar enviar um arquivo ao usuario, execute: node "${HOME}/.claude/hooks/telegram-send.mjs" "CAMINHO_DO_ARQUIVO" --surface "surf-${key}". Use o caminho real do arquivo gerado; o comando envia PDF, Excel, videos e outros anexos ao chat.]`;
 
-// Estado do pane pelo wmux. "working" = digitar agora cai no meio da execucao.
 const paneState = async (surface) => {
-  try { return JSON.parse(await wmux(["agent-state", "--surface", surface]))?.state?.state || null; } catch { return null; }
+  const data = JSON.parse(await wmux(["agent-state", "--surface", surface]));
+  return data.state?.state || null;
 };
 
-const typeInto = async (surface, body) => {
-  await wmux(["send", "--surface", surface, body]);
-  // a TUI precisa de um respiro entre o texto colado e o enter
-  await new Promise((r) => setTimeout(r, 400));
-  await wmux(["send-key", "enter", "--surface", surface]);
+const typeInto = async (surface, body, agent = "", state = null) => {
+  // Acknowledge both writes. Bracketed paste preserves newlines as a single draft.
+  const text = String(body).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  const result = JSON.parse(await wmux(["send", "--surface", surface, `\x1b[200~${text}\x1b[201~`]));
+  if (!result.ok) throw new Error("O wmux nao confirmou a colagem. A mensagem nao sera repetida automaticamente.");
+  await pause(600);
+  try {
+    const keys = agent === "claude" && state === "working"
+      ? [["x", "--ctrl"], ["s", "--ctrl"]] : [["enter"]];
+    for (const keyspec of keys) {
+      const sent = JSON.parse(await wmux(["send-key", ...keyspec, "--surface", surface]));
+      if (!sent.ok) throw new Error("tecla nao confirmada");
+    }
+  } catch {
+    throw new Error(`Texto colado, mas o envio nao foi confirmado. Use /enviar s:${surface.replace(/^surf-/, "").slice(0, 8)} para enviar o rascunho sem colar de novo.`);
+  }
 };
 
 const marcaCelular = (key) => {
-  // A proxima resposta deste pane volta para o celular mesmo se for curta.
   try { mkdirSync(STATE, { recursive: true }); writeFileSync(join(STATE, `phone-${key}.txt`), String(Date.now())); } catch {}
 };
 
-// Entrega agora, ou enfileira se o agente estiver trabalhando ou bloqueado.
+const submitTracked = async (target, body) => {
+  let receipt;
+  try {
+    receipt = await tracker.received(target);
+    const native=JSON.parse(await wmux(["agent-state","--surface",target.surface])).state;
+    const provider=native?.sessionProvider || native?.agent;
+    if(provider && provider!==target.agent || target.sessionId && native?.sessionId && target.sessionId!==native.sessionId)throw new Error("O agente ou a conversa mudou antes do envio. Escolha o destino novamente em Agentes.");
+    const state=native?.state || null;
+    if (state === "blocked") throw new Error("O agente esta pedindo permissao. Responda pelos botoes antes de enviar uma nova instrucao.");
+    marcaCelular(target.key);
+    await typeInto(target.surface, telegramPrompt(body, target.key, receipt?.marker), target.agent, state);
+    log(`texto e envio confirmados pelo wmux para ${target.label} [${target.key}]`);
+    if (receipt) await tracker.submitted(receipt.id);
+  } catch (error) {
+    if (receipt) await tracker.failed(receipt.id, error);
+    throw error;
+  }
+};
+
 const deliver = async (target, body) => {
-  const st = await paneState(target.surface);
-  if (st === "working" || st === "blocked") {
-    const q = readQueue();
-    q.push({ key: target.key, surface: target.surface, label: target.label, body, at: Date.now() });
-    writeQueue(q);
-    log(`enfileirado para ${target.label} [${target.key}] (estado ${st})`);
-    const quantos = q.filter((x) => x.key === target.key).length;
-    await reply(`${target.label} esta ${st === "blocked" ? "esperando permissao" : "trabalhando"}. Guardei na fila (${quantos}) e mando quando terminar.`);
-    return;
-  }
-  marcaCelular(target.key);
-  await typeInto(target.surface, body);
-  log(`enviado para ${target.label} [${target.key}]: ${body.slice(0, 80)}`);
-  await reply(`-> ${target.label} [s:${target.key}]`);
+  const previous = deliveries.get(target.surface) || Promise.resolve();
+  const job = previous.catch(() => {}).then(async () => {
+    await refreshLive();
+    const current=activeSurfaces()[target.key];
+    if (!current) throw new Error("Este terminal foi fechado. Use /panes ou /sessoes para escolher outro.");
+    if(current.surface!==target.surface || current.agent!==target.agent || target.sessionId && current.sessionId && current.sessionId!==target.sessionId)throw new Error("O agente ou a conversa mudou antes do envio. Escolha o destino novamente em Agentes.");
+    await submitTracked({key:target.key,...current},body);
+  });
+  deliveries.set(target.surface, job);
+  try { await job; } finally { if (deliveries.get(target.surface) === job) deliveries.delete(target.surface); }
 };
-
-// Despeja a fila assim que o pane sai de "working". Um item por pane por vez,
-// senao tudo empilha na mesma tela e vira uma mensagem so.
-const flushQueue = async () => {
-  const q = readQueue();
-  if (!q.length) return;
-  const restante = [];
-  const jaEnviado = new Set();
-  for (const item of q) {
-    if (jaEnviado.has(item.key)) { restante.push(item); continue; }
-    const st = await paneState(item.surface);
-    if (st === "working" || st === "blocked") { restante.push(item); continue; }
-    marcaCelular(item.key);
-    await typeInto(item.surface, item.body);
-    jaEnviado.add(item.key);
-    log(`fila -> ${item.label} [${item.key}]: ${item.body.slice(0, 60)}`);
-    await reply(`Da fila -> ${item.label} [s:${item.key}]: ${item.body.slice(0, 60)}`);
-  }
-  writeQueue(restante);
-};
-
 
 // Resposta longa vira arquivo em vez de ser cortada em 3800 caracteres.
 const sendDocument = async (nome, conteudo, legenda) => {
@@ -336,8 +364,10 @@ const sendDocument = async (nome, conteudo, legenda) => {
   form.append("chat_id", String(cfg.chatId));
   form.append("document", new Blob([conteudo], { type: "text/markdown" }), nome);
   if (legenda) form.append("caption", legenda.slice(0, 900));
-  const r = await fetchRetry(`https://api.telegram.org/bot${cfg.botToken}/sendDocument`, { method: "POST", body: form });
-  log(`documento ${nome} http ${r.status}`);
+  const r = await fetch(telegramUrl(cfg, "sendDocument"), { method: "POST", body: form, signal: AbortSignal.timeout(60000) });
+  const data = await r.json();
+  if (!r.ok || !data.ok) throw new Error(`Telegram recusou o documento: ${data.description || r.status}`);
+  log(`documento ${nome} confirmado`);
 };
 
 const git = (cwd, args) => new Promise((res) => {
@@ -347,21 +377,9 @@ const git = (cwd, args) => new Promise((res) => {
 });
 
 // Baixa foto/documento do Telegram para a pasta do terminal.
-const baixarAnexo = async (fileId, nomeSugerido, destinoDir) => {
-  const info = await (await fetchRetry(`https://api.telegram.org/bot${cfg.botToken}/getFile?file_id=${fileId}`)).json();
-  if (!info.ok) throw new Error(info.description || "getFile falhou");
-  const r = await fetchRetry(`https://api.telegram.org/file/bot${cfg.botToken}/${info.result.file_path}`);
-  const buf = Buffer.from(await r.arrayBuffer());
-  const dir = `${destinoDir}/telegram-anexos`;
-  await mkdir(dir, { recursive: true });
-  const ext = (info.result.file_path.split(".").pop() || "bin").toLowerCase();
-  const nome = nomeSugerido || `${new Date().toISOString().replace(/[:.]/g, "-")}.${ext}`;
-  const destino = `${dir}/${nome}`;
-  writeFileSync(destino, buf);
-  log(`anexo salvo: ${destino} (${buf.length} bytes)`);
-  return destino;
+const baixarAnexo = async (fileId, nomeSugerido, destinoDir, fileSize) => {
+  return downloadFile(cfg, fileId, { directory: `${destinoDir}/telegram-anexos`, fileName: nomeSugerido, fileSize });
 };
-
 
 // Flags de subida por harness, vindas do config. Vazio = o agente sobe
 // perguntando permissao, e cada pergunta dele vira push no seu Telegram.
@@ -374,6 +392,155 @@ const flagsFor = (cli) => {
 };
 
 const surfaces = () => { try { return JSON.parse(readFileSync(SURFACES, "utf8")); } catch { return {}; } };
+
+let liveSnapshot = null;
+let liveRefresh = null;
+const refreshLive = () => {
+  if(liveRefresh)return liveRefresh;
+  liveRefresh=loadLiveSnapshot().catch(error=>{liveSnapshot=null;throw error;}).finally(()=>{liveRefresh=null;});
+  return liveRefresh;
+};
+const loadLiveSnapshot = async () => {
+  const [workspaceData, stateData, agentData] = await Promise.all([
+    wmux(["list-workspaces"]).then(JSON.parse),
+    wmux(["agent-state"]).then(JSON.parse),
+    wmux(["agent", "list"]).then(JSON.parse),
+  ]);
+  const workspaces = workspaceData.workspaces || [];
+  const rows = await Promise.all(workspaces.map(async (workspace) => {
+    const data = JSON.parse(await wmux(["list-surfaces", "--workspace", workspace.id]));
+    return (data.surfaces || []).filter((s) => s.type === "terminal").map((s) => ({ ...s, workspace }));
+  }));
+  const states = stateData.states || [], agents = agentData.agents || [];
+  const eligible = new Set();
+  for (const surface of rows.flat()) {
+    const st = states.find((s) => s.surfaceId === surface.id);
+    const managed = agents.find((a) => a.surfaceId === surface.id && a.status === "running");
+    const old = surfaces()[surface.id.replace(/^surf-/, "").slice(0, 8)];
+    const provider = st?.sessionProvider || st?.agent || (managed?.cmd?.match(/\b(claude|codex|opencode)\b/) || [])[1] || old?.agent;
+    if (!["claude", "codex", "opencode"].includes(provider)) continue;
+    let identified = Boolean(managed || st?.sessionId && ["working", "blocked", "idle", "done"].includes(st.state));
+    if (!identified) {
+      // Manual Codex panes may not report live state. Verify the current TUI,
+      // rather than treating a historical registry entry as an active process.
+      let screen = "";
+      try { screen = await readScreen(surface.id); } catch {}
+      identified = provider === "codex"
+        ? /\u203a/.test(screen) && /for shortcuts|esc to interrupt/i.test(screen) && /codex|gpt-|openai/i.test(screen)
+        : provider === "claude"
+          ? /\u276f/.test(screen) && /for shortcuts|shift\+tab|bypass permissions|accept edits|esc to interrupt|claude/i.test(screen)
+          : /opencode/i.test(screen) && /ctrl|tab|esc/i.test(screen);
+    }
+    if (!identified) continue;
+    eligible.add(surface.id);
+    const cwd = old?.cwd || managed?.cwd || surface.workspace.cwd;
+    if (!old || old.agent !== provider || managed?.cwd && old.cwd !== managed.cwd || st?.sessionId && old.sessionId !== st.sessionId) {
+      registerSurface(surface.id, old?.label || managed?.label || cwd?.split(/[\\/]/).filter(Boolean).pop() || provider,
+        managed?.agentId, provider, { cwd: managed?.cwd || cwd, ...(st?.sessionId ? { sessionId: st.sessionId } : {}) });
+    }
+  }
+  liveSnapshot = { ids: eligible, presentIds:new Set(rows.flat().map(row=>row.id)), states, agents };
+  return activeSurfaces();
+};
+
+const activeSurfaces = () => {
+  if (!liveSnapshot) return {};
+  return Object.fromEntries(Object.entries(surfaces()).filter(([key, value]) => key !== "__last" && liveSnapshot.ids.has(value.surface)));
+};
+
+const tracker = createTaskTracker({home:HOME,api:(method,body)=>api(method,body,{timeoutMs:2500,tries:1}),getChatId:()=>cfg.chatId});
+const panel = createPanel({
+  home:HOME,api,getChatId:()=>cfg.chatId,getActive:activeSurfaces,refreshLive,
+  getStates:()=>liveSnapshot?.states || [],getTracker:()=>tracker,
+  getProjects:()=>Object.values(surfaces()).filter(value=>value && typeof value.cwd === "string").sort((a,b)=>(b.at||0)-(a.at||0)).map(value=>({cwd:value.cwd,label:value.alias || value.label})),
+  showSessions:()=>showSessions(),sendFile:(file,options)=>sendFile(cfg,file,options),
+  stopAgent:async (key,expected)=>{
+    const target=activeSurfaces()[key];
+    if(!target)throw new Error("Esse agente nao esta mais ativo.");
+    const native=JSON.parse(await wmux(["agent-state","--surface",target.surface])).state;
+    const provider=native?.sessionProvider || native?.agent;
+    if(expected && (expected.agent!==target.agent || expected.sessionId && target.sessionId && expected.sessionId!==target.sessionId) || provider && provider!==target.agent || target.sessionId && native?.sessionId && target.sessionId!==native.sessionId)throw new Error("A conversa mudou. Escolha o agente novamente antes de interromper.");
+    const result=JSON.parse(await wmux(["send-key","esc","--surface",target.surface]));
+    if(!result.ok)throw new Error("O wmux nao confirmou a interrupcao.");
+  },
+});
+
+let monitorRunning = false;
+const monitorTasks = async () => {
+  if(monitorRunning)return;
+  monitorRunning = true;
+  try {
+    await refreshLive();
+    await tracker.poll({entries:activeSurfaces(),states:liveSnapshot.states,presentSurfaces:[...liveSnapshot.presentIds]});
+  } catch(error) {
+    log(`acompanhamento indisponivel: ${error.message}`);
+    try {await tracker.poll({offline:true});} catch {}
+  }
+  finally {monitorRunning=false;}
+};
+
+const sessionChoices = new Map();
+const sessionMenus = new Map();
+let menuSequence = 0;
+const sendSessionPage = async (token, offset = 0, messageId) => {
+  const all = sessionMenus.get(token);
+  if (!all || !Number.isInteger(offset) || offset < 0 || offset >= all.length) throw new Error("Lista expirada. Abra /sessoes novamente.");
+  const lines = [`Conversas salvas · ${offset + 1} a ${Math.min(offset + 8, all.length)} de ${all.length}:`], keyboard = [];
+  for (const session of all.slice(offset, offset + 8)) {
+    sessionChoices.set(`${session.agent}:${session.id}`, session);
+    const title = String(session.title || session.cwd || session.id).replace(/\s+/g, " ").slice(0, 75);
+    lines.push(`${session.agent} · ${title}\n${session.cwd.slice(-180)}\n${new Date(session.updatedAt).toLocaleString("pt-BR")} · ${session.id}`);
+    keyboard.push([{ text: `${session.agent}: ${title}`.slice(0, 60), callback_data: `sr:${session.agent}:${session.id}` }]);
+  }
+  const navigation = [];
+  if (offset > 0) navigation.push({ text: "Mais recentes", callback_data: `sp:${token}:${Math.max(0, offset - 8)}` });
+  if (offset + 8 < all.length) navigation.push({ text: "Mais antigas", callback_data: `sp:${token}:${offset + 8}` });
+  if (navigation.length) keyboard.push(navigation);
+  lines.push("Toque para retomar. /sessoes <agente> <projeto ou titulo> filtra a lista.");
+  await api(messageId ? "editMessageText" : "sendMessage", { chat_id: cfg.chatId, ...(messageId ? { message_id: messageId } : {}), text: lines.join("\n\n").slice(0, 4096), reply_markup: { inline_keyboard: keyboard } });
+};
+const showSessions = async (arg = "") => {
+  const match = arg.trim().match(/^(claude|codex)\b\s*(.*)$/i);
+  const agent = match?.[1]?.toLowerCase() || "", query = match ? match[2] : arg.trim();
+  const all = discoverSessions({ home: HOME, agent, query, limit: 10000 });
+  if (!all.length) { await reply("Nenhuma conversa salva encontrada para esse filtro. Use /sessoes claude ou /sessoes codex."); return; }
+  const token = (++menuSequence).toString(36);
+  if (sessionMenus.size >= 5) sessionMenus.delete(sessionMenus.keys().next().value);
+  sessionMenus.set(token, all);
+  await sendSessionPage(token);
+};
+
+const resumeSession = async (session) => {
+  if (!session.cwd || !existsSync(session.cwd)) throw new Error("A pasta desta conversa nao existe mais neste computador.");
+  try { await refreshLive(); } catch { /* Spawn below reports the wmux failure. */ }
+  const existing = Object.entries(activeSurfaces()).find(([, v]) => v.agent === session.agent && v.sessionId === session.id);
+  if (existing) { await reply(`Essa conversa ja esta aberta em ${existing[1].label} [s:${existing[0]}]. Responda esta mensagem para continuar.`); return; }
+  if (session.agent === "opencode" && !/^[a-z0-9_-]{1,160}$/i.test(session.id)) throw new Error("ID de conversa OpenCode invalido.");
+  const cmd = session.agent === "opencode"
+    ? `opencode --session ${session.id}${flagsFor("opencode")}`
+    : buildResumeCommand(session, flagsFor(session.agent).trim());
+  const ids = JSON.parse(await wmux(["agent", "spawn", "--cmd", cmd, "--cwd", session.cwd, "--label", session.title?.slice(0, 60) || session.agent]));
+  const key = registerSurface(ids.surfaceId, session.cwd.split(/[\\/]/).filter(Boolean).pop() || session.agent, ids.agentId, session.agent,
+    { cwd: session.cwd, sessionId: session.id });
+  await notify(`Retomando ${session.agent}: ${session.title || session.id}\nConversa ${session.id}\n[s:${key}]\nAguarde o agente carregar antes de enviar a proxima instrucao.`);
+};
+
+const resumeArgument = async (arg) => {
+  if (!arg.trim()) { await showSessions(); return; }
+  const pane = arg.trim().match(/^\[?s:([a-f0-9]{4,8})\]?$/i);
+  if (pane) {
+    const matches = Object.entries(surfaces()).filter(([k]) => k !== "__last" && k.startsWith(pane[1].toLowerCase()));
+    if (matches.length !== 1) throw new Error("Terminal nao encontrado ou id ambiguo. Use /sessoes.");
+    const hit = matches[0][1];
+    if (!hit.sessionId) throw new Error("Esse terminal nao tem id de conversa salvo. Use /sessoes para escolher no historico.");
+    await resumeSession({ ...hit, id: hit.sessionId }); return;
+  }
+  const match = arg.trim().match(/^(?:(claude|codex)\s+)?([a-f0-9-]{8,36})$/i);
+  if (!match) { await showSessions(arg); return; }
+  const choices = discoverSessions({ home: HOME, agent: match[1] || "", query: match[2], limit: 100 }).filter((s) => s.id.startsWith(match[2].toLowerCase()));
+  if (choices.length !== 1) { await reply("Conversa nao encontrada ou id ambiguo. Use /sessoes <agente> <filtro>."); return; }
+  await resumeSession(choices[0]);
+};
 
 
 const norm = (t) => t.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
@@ -401,7 +568,7 @@ const tolerance = (word) => (word.length <= 4 ? 0 : word.length <= 6 ? 2 : 3);
 // "myapp, roda os testes" / "no backend ..." / "terminal front, ...".
 const FILLERS = /^(manda|mande|envia|envie|fala|diz|no|na|pro|pra|para|o|a|terminal|pane|agente)\s+/i;
 const matchSpoken = (text) => {
-  const map = surfaces();
+  const map = activeSurfaces();
   const known = Object.entries(map).filter(([k]) => k !== "__last")
     .map(([key, v]) => ({ key, ...v, words: norm(v.alias || v.label).replace(/^[^a-z0-9]+/, "") }))
     .filter((k) => k.words);
@@ -424,11 +591,13 @@ const matchSpoken = (text) => {
       const candidate = tokens.slice(0, take).join(" ").replace(/[,.:;!?]+$/, "");
       const d = dist(candidate, k.words);
       if (d <= tolerance(k.words) && (!best || d < best.d)) {
-        best = { d, k, consumed: tokens.slice(0, take).join(" ").length };
+        best = { d, k, consumed: tokens.slice(0, take).join(" ").length, ambiguous: false };
+      } else if (best && d === best.d && k.key !== best.k.key) {
+        best.ambiguous = true;
       }
     }
   }
-  if (!best) return null;
+  if (!best || best.ambiguous) return null;
 
   const body = original.slice(cut + best.consumed).replace(/^[,.:;!?\s]+/, "").trim();
   if (!body) return null;
@@ -441,12 +610,13 @@ const matchSpoken = (text) => {
 //   2. responder (reply) a notificacao daquele terminal
 //   3. nenhuma das duas -> o ultimo terminal que notificou
 const resolve = (update, text) => {
-  const map = surfaces();
+  const map = activeSurfaces();
   const pick = (key) => (key && map[key] ? { key, body: null, ...map[key] } : null);  // ...map traz surface, label, cwd, agent
 
   const byId = text.match(/^\[?s:([0-9a-f]{4,8})\]?\s+([\s\S]+)$/i);
   if (byId) {
-    const key = Object.keys(map).find((k) => k !== "__last" && k.startsWith(byId[1].toLowerCase()));
+    const keys = Object.keys(map).filter((k) => k.startsWith(byId[1].toLowerCase()));
+    const key = keys.length === 1 ? keys[0] : null;
     const hit = pick(key);
     if (hit) return { ...hit, body: byId[2].trim() };
     return { missing: byId[1] };
@@ -455,36 +625,53 @@ const resolve = (update, text) => {
   const byLabel = text.match(/^@(\S+)\s+([\s\S]+)$/);
   if (byLabel) {
     const want = byLabel[1].toLowerCase();
-    const key = Object.entries(map).filter(([k]) => k !== "__last")
-      .sort((a, b) => b[1].at - a[1].at)
-      .find(([, v]) => String(v.label).toLowerCase().includes(want))?.[0];
+    const names = (v) => [v.alias, v.label].filter(Boolean).map((s) => String(s).toLowerCase());
+    const exact = Object.entries(map).filter(([, v]) => names(v).includes(want));
+    const matches = exact.length ? exact : Object.entries(map).filter(([, v]) => names(v).some((s) => s.includes(want)));
+    const key = matches.length === 1 ? matches[0][0] : null;
     const hit = pick(key);
     if (hit) return { ...hit, body: byLabel[2].trim() };
     return { missing: byLabel[1] };
   }
 
-  const quoted = update.message?.reply_to_message?.text || "";
+  const quoted = update.message?.reply_to_message?.text || update.message?.reply_to_message?.caption || "";
   const m = quoted.match(/\[s:([0-9a-f]{8})\]/);
   if (m) return pick(m[1]);
 
   const spokenHit = matchSpoken(text);
   if (spokenHit) return spokenHit;
+  const chosen = panel.selectedTarget();
+  if(chosen)return chosen.staleSelection ? {missing:chosen.label,staleSelection:true} : chosen;
   // Sem id e sem reply: cai no ultimo terminal que notificou, a menos que
   // telegram.json traga "requireTarget": true.
   if (cfg.requireTarget) return null;
-  return pick(map.__last);
+  return pick(surfaces().__last);
 };
 
 
 // Clique em botao de permissao: "k:<id>:<tecla>" vira tecla no pane.
 const handleCallback = async (q) => {
   if (String(q.message?.chat?.id ?? q.from?.id) !== String(cfg.chatId)) { log(`callback ignorado de ${q.from?.id}`); return; }
+  if(await panel.handleCallback(q))return;
   const data = String(q.data || "");
-  const m = data.match(/^k:([0-9a-f]{4,8}):(.+)$/);
+  const page = data.match(/^sp:([a-z0-9]+):(\d+)$/);
+  if (page) {
+    await api("answerCallbackQuery", { callback_query_id: q.id });
+    await sendSessionPage(page[1], Number(page[2]), q.message?.message_id); return;
+  }
+  const session = data.match(/^sr:(claude|codex):([a-f0-9-]{36})$/i);
+  if (session) {
+    await api("answerCallbackQuery", { callback_query_id: q.id, text: "Carregando conversa..." });
+    const choice = sessionChoices.get(`${session[1]}:${session[2]}`) || discoverSessions({ home: HOME, agent: session[1], query: session[2], limit: 10 }).find((s) => s.id === session[2]);
+    if (!choice) throw new Error("Conversa nao encontrada. Abra /sessoes novamente.");
+    await resumeSession(choice); return;
+  }
+  await refreshLive();
+  const m = data.match(/^k:([0-9a-f]{4,8}):(1|2|esc)$/);
   const ack = (t) => api("answerCallbackQuery", { callback_query_id: q.id, text: t.slice(0, 200) });
   if (!m) { await ack("Botao nao reconhecido"); return; }
 
-  const map = surfaces();
+  const map = activeSurfaces();
   const key = Object.keys(map).find((k) => k !== "__last" && k.startsWith(m[1]));
   const hit = key && map[key];
   if (!hit) { await ack("Terminal nao existe mais"); return; }
@@ -504,21 +691,23 @@ const handle = async (update) => {
   const msg = update.message;
   if (!msg) return;
   if (String(msg.chat?.id) !== String(cfg.chatId)) { log(`ignorado chat ${msg.chat?.id}`); return; }
+  if(await panel.handleMessage(msg))return;
+  if (!/^\/(?:sessoes|sessions|resume|retomar)(?:\s|$)/.test(msg.text || "")) await refreshLive();
 
   // Foto ou arquivo: salva na pasta do terminal e entrega o caminho ao agente.
-  const anexo = (msg.photo && msg.photo[msg.photo.length - 1]) || msg.document;
+  const anexo = (msg.photo && msg.photo[msg.photo.length - 1]) || msg.document || msg.video || msg.animation;
   if (anexo) {
     const legenda = (msg.caption || "").trim();
     const alvo2 = resolve(update, legenda || "");
     if (!alvo2 || alvo2.missing) { await reply("Mande o arquivo respondendo a notificacao do terminal, ou com legenda s:<id> ..."); return; }
     if (!alvo2.cwd) { await reply(`Nao sei a pasta de ${alvo2.label} ainda. Ele precisa notificar uma vez primeiro.`); return; }
     let caminho;
-    try { caminho = await baixarAnexo(anexo.file_id, msg.document?.file_name, alvo2.cwd); }
+    try { caminho = await baixarAnexo(anexo.file_id, msg.document?.file_name || msg.video?.file_name, alvo2.cwd, anexo.file_size); }
     catch (e) { await reply(`Nao consegui salvar o arquivo: ${e.message}`); return; }
     const ordem = (alvo2.body || legenda)
       ? `${alvo2.body || legenda}${String.fromCharCode(10)}${String.fromCharCode(10)}Arquivo: ${caminho}`
       : `Recebi um arquivo em: ${caminho}`;
-    await reply(`Salvo em ${caminho}`);
+    await notify(`Salvo em ${caminho}`);
     await deliver(alvo2, ordem);
     return;
   }
@@ -531,7 +720,7 @@ const handle = async (update) => {
     catch (e) { log(`transcricao explodiu: ${e?.message}`); }
     if (!heard) { await reply("Nao consegui transcrever esse audio (rede ou transcricao falhou). Mande de novo."); return; }
     text = heard;
-    await reply(`Ouvi: ${heard}`);
+    await notify(`Ouvi: ${heard}`);
   }
   if (!text) return;
 
@@ -560,34 +749,36 @@ const handle = async (update) => {
   if (/^\/codex/.test(text)) { await spawnAgent(text.replace(/^\/codex/, ""), "codex"); return; }
   if (/^\/opencode/.test(text)) { await spawnAgent(text.replace(/^\/opencode/, ""), "opencode"); return; }
 
-  // Panes abertos na mao (inclusive Codex) nao se registram sozinhos ate
-  // notificarem. /scan pega todos os que o wmux conhece.
-  if (/^\/retomar/.test(text)) {
-    const key0 = text.replace(/^\/retomar/, "").trim().replace(/^\[?s:/, "").replace(/\]$/, "");
-    const map = surfaces();
-    const key = key0 ? Object.keys(map).find((k) => k !== "__last" && k.startsWith(key0.toLowerCase())) : map.__last;
-    const hit = key && map[key];
-    if (!hit) { await reply("Use: /retomar s:<id>. /status lista os ids."); return; }
-    if (!hit.cwd) { await reply(`Nao sei a pasta de ${hit.label}; nao da para retomar.`); return; }
+  if (/^\/(?:retomar|resume)(?:\s|$)/.test(text)) {
+    await resumeArgument(text.replace(/^\/(?:retomar|resume)/, "").trim()); return;
+  }
+  if (/^\/(?:sessoes|sessions)(?:\s|$)/.test(text)) {
+    await showSessions(text.replace(/^\/(?:sessoes|sessions)/, "").trim()); return;
+  }
 
-    const agente = hit.agent || "claude";
-    // So o Codex nao expoe id de sessao para o wmux; nele o melhor disponivel
-    // e a ultima sessao daquela pasta.
-    const cmd = agente === "codex" ? `codex resume --last${flagsFor("codex")}`
-      : agente === "opencode" ? `opencode ${hit.sessionId ? `--session ${hit.sessionId}` : "--continue"}${flagsFor("opencode")}`
-      : `claude ${hit.sessionId ? `--resume ${hit.sessionId}` : "--continue"}${flagsFor("claude")}`;
-
-    const out = await wmux(["agent", "spawn", "--cmd", cmd, "--cwd", hit.cwd, "--label", hit.label]);
-    let ids;
-    try { ids = JSON.parse(out); } catch { await reply(`Nao consegui abrir o terminal em ${hit.cwd}.`); return; }
-
-    const novo = registerSurface(ids.surfaceId, hit.label, ids.agentId, agente);
-    const m2 = surfaces();
-    m2[novo] = { ...m2[novo], cwd: hit.cwd, alias: hit.alias, sessionId: hit.sessionId };
-    try { writeFileSync(SURFACES, JSON.stringify(m2, null, 2)); } catch {}
-    log(`retomado ${hit.label}: ${cmd}`);
-    await reply(`Retomando ${hit.label} com "${cmd}" [s:${novo}].${hit.sessionId ? "" : " Sem id de sessao guardado: abri a ultima daquela pasta."}`);
+  if (/^\/arquivo(?:\s|$)/.test(text)) {
+    const argument = text.replace(/^\/arquivo\s*/, "");
+    const target = resolve(update, argument);
+    if (!target || target.missing || !(target.body ?? argument).trim()) throw new Error("Use /arquivo s:<id> caminho-do-arquivo (ou responda ao terminal com /arquivo caminho).");
+    const file = (target.body ?? argument).trim().replace(/^["']|["']$/g, "");
+    const path = /^[a-z]:[\\/]|^\\\\|^\//i.test(file) ? file : join(target.cwd, file);
+    await sendFile(cfg, path, { surface: target.surface, caption: target.label });
+    try {recordSentFile(path,{home:HOME,projectDir:target.cwd,surface:target.surface});} catch(error) {log(`catalogo: ${error.message}`);}
     return;
+  }
+
+  if (/^\/enviar(?:\s|$)/.test(text)) {
+    const mm = text.match(/s:([a-f0-9]{4,8})/i);
+    const hits = Object.entries(activeSurfaces()).filter(([key]) => mm && key.startsWith(mm[1].toLowerCase()));
+    if (hits.length !== 1) throw new Error("Use /enviar s:<id> com um terminal ativo.");
+    const [key, hit] = hits[0], state = await paneState(hit.surface);
+    if (state === "blocked") throw new Error("Responda ao pedido de permissao antes de enviar o rascunho.");
+    const keys = hit.agent === "claude" && state === "working" ? [["x", "--ctrl"], ["s", "--ctrl"]] : [["enter"]];
+    for (const spec of keys) {
+      const result = JSON.parse(await wmux(["send-key", ...spec, "--surface", hit.surface]));
+      if (!result.ok) throw new Error("O wmux nao confirmou a tecla.");
+    }
+    await notify(`Tecla de envio entregue a ${hit.label} [s:${key}].`); return;
   }
 
   if (/^\/diff/.test(text)) {
@@ -633,7 +824,7 @@ ${tela.trim()}`);
   }
 
   if (/^\/status/.test(text)) {
-    const map = surfaces();
+    const map = activeSurfaces();
     const known = Object.entries(map).filter(([k]) => k !== "__last");
     if (!known.length) { await reply("Nenhum terminal registrado. Mande /scan."); return; }
 
@@ -676,12 +867,9 @@ ${tela.trim()}`);
     return;
   }
 
-  if (/^\/scan/.test(text)) {
-    const out = await wmux(["agent", "list"]);
-    let live = [];
-    try { live = (JSON.parse(out).agents || []).filter((a) => a.status === "running"); } catch {}
-    const added = live.map((a) => `[s:${registerSurface(a.surfaceId, a.label || a.cmd, a.agentId, a.cmd)}] ${a.label || a.cmd} (${a.cmd})`);
-    await reply(added.length ? ["Registrados:", ...added].join(String.fromCharCode(10)) : "Nenhum pane ativo encontrado.");
+  if (text === "/scan") {
+    const entries = Object.entries(activeSurfaces());
+    await reply(entries.length ? entries.map(([key, hit]) => `[s:${key}] ${hit.alias || hit.label} ? ${hit.agent}`).join("\n") : "Nenhum agente ativo encontrado.");
     return;
   }
 
@@ -698,11 +886,11 @@ ${tela.trim()}`);
   if (text === "/ajuda" || text === "/help" || text === "/start") { await reply(HELP); return; }
 
   if (text === "/panes" || text === "/terminais") {
-    const map = surfaces();
+    const map = activeSurfaces();
     const rows = Object.entries(map).filter(([k]) => k !== "__last")
       .sort((a, b) => b[1].at - a[1].at)
-      .map(([k, v]) => `[s:${k}] ${v.label}${map.__last === k ? "  <- ultimo" : ""}`);
-    await reply(rows.length ? `Terminais conhecidos:\n${rows.join("\n")}` : "Nenhum terminal registrado ainda.");
+      .map(([k, v]) => `[s:${k}] ${v.alias || v.label} · ${v.agent} · ${liveSnapshot?.states.find((st) => st.surfaceId === v.surface)?.state || "ativo"}`);
+    await reply(rows.length ? `Agentes ativos:\n${rows.join("\n")}` : "Nenhum agente ativo. Use /sessoes para retomar uma conversa.");
     return;
   }
 
@@ -718,6 +906,9 @@ ${tela.trim()}`);
 };
 
 
+export { handle, refreshLive, activeSurfaces, resolve, deliver, typeInto, registerSurface, showSessions, resumeArgument, panel, tracker, monitorTasks };
+
+async function main() {
 // Instancia unica: duas pontes fazendo getUpdates dao 409 no Telegram.
 await new Promise((ok) => {
   const guard = createServer();
@@ -746,10 +937,11 @@ const HEARTBEAT = `${HOME}/.claude/telegram-bridge.heartbeat`;
 const bater = () => { try { writeFileSync(HEARTBEAT, String(Date.now())); } catch {} };
 bater();
 setInterval(bater, 30000);
+setInterval(()=>{monitorTasks().catch(error=>log(`acompanhamento: ${error.message}`));},15000);
 setInterval(() => { varrerSessoes().catch(() => {}); }, 30000);
 varrerSessoes().catch(() => {});
 
-setInterval(() => { flushQueue().catch((e) => log(`flush erro: ${e?.message}`)); }, 3000);
+// Busy messages are delivered immediately; historical queue files are never discarded.
 
 let offset = existsSync(OFFSET) ? Number(readFileSync(OFFSET, "utf8")) || 0 : 0;
 log(`bridge iniciou, offset=${offset}`);
@@ -759,16 +951,22 @@ while (true) {
     const r = await api("getUpdates", { offset, timeout: 30, allowed_updates: ["message", "callback_query"] });
     if (!r.ok) { log(`getUpdates falhou: ${r.description}`); await new Promise((s) => setTimeout(s, 5000)); continue; }
     for (const u of r.result) {
-      offset = u.update_id + 1;
-      writeFileSync(OFFSET, String(offset));
       try { await handle(u); }
       catch (e) {
         log(`handle erro: ${e?.message} | ${String(e?.stack).split(String.fromCharCode(10))[1] || ""}`);
-        try { await reply(`Falhei ao processar sua mensagem: ${e?.message}. Mande de novo.`); } catch {}
+        try { await reply(`Falhei ao processar sua mensagem: ${e?.message}`); } catch {}
       }
+      offset = u.update_id + 1;
+      writeFileSync(OFFSET, String(offset));
     }
   } catch (e) {
     log(`loop erro: ${e?.message}`);
     await new Promise((s) => setTimeout(s, 5000));
   }
+}
+
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => { log(`fatal: ${error.message}`); process.exitCode = 1; });
 }

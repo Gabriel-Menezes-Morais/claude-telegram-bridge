@@ -5,12 +5,17 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { connect } from "node:net";
+import { pathToFileURL } from "node:url";
 
 const HOME = homedir().split(String.fromCharCode(92)).join("/");
 const CONFIG = process.env.CLAUDE_TG_CONFIG || `${HOME}/.claude/telegram.json`;
 const SURFACES = `${HOME}/.claude/telegram-surfaces.json`;
 const LOG = `${HOME}/.claude/telegram-hook.log`;
 const log = (m) => { try { appendFileSync(LOG, `${new Date().toISOString()} [opencode] ${m}\n`); } catch {} };
+// The plugin is installed in another directory; observation lives with the daemon.
+const tracking = import(pathToFileURL(`${HOME}/.claude/hooks/tracking.mjs`).href).catch(() => ({
+  recordActivity() {}, activityMarkers: () => [], withActivityNotice: (_activity, send) => send(),
+}));
 
 const loadCfg = () => {
   try { return existsSync(CONFIG) ? JSON.parse(readFileSync(CONFIG, "utf8")) : null; } catch { return null; }
@@ -84,22 +89,26 @@ const send = async (texto) => {
 const enviarUm = async (text) => {
   const cfg = loadCfg();
   if (!cfg?.botToken || !cfg?.chatId) return;
+  let lastError;
   for (let i = 0; i < 3; i++) {
     try {
       const r = await fetch(`https://api.telegram.org/bot${cfg.botToken}/sendMessage`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: cfg.chatId, text: text.slice(0, 4096), disable_web_page_preview: true }),
+        signal: AbortSignal.timeout(15000),
       });
-      // Consumir o corpo devolve o socket ao undici, em vez de deixa-lo preso.
-      try { await r.text(); } catch {}
+      const result = await r.json();
+      if (!r.ok || !result.ok) throw new Error(`Telegram http ${r.status}: ${result.description || "envio recusado"}`);
       log(`telegram http ${r.status}`);
       return;
     } catch (e) {
+      lastError = e;
       log(`rede falhou (${i + 1}/3): ${e.cause?.code || e.message}`);
       await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
     }
   }
+  throw lastError;
 };
 
 export const TelegramPlugin = async ({ directory }) => {
@@ -107,6 +116,9 @@ export const TelegramPlugin = async ({ directory }) => {
   // Parte de texto nao diz o papel; message.updated diz. Sem esse cruzamento a
   // ponte mandaria de volta o que voce mesmo digitou.
   const assistantMsgs = new Set();
+  const userMsgs = new Set();
+  const observedUsers = new Set();
+  const completedTools = new Set();
   const lastText = new Map();
   log(`plugin carregado em ${label}`);
 
@@ -118,11 +130,21 @@ export const TelegramPlugin = async ({ directory }) => {
       if (type === "message.updated") {
         const info = event.properties?.info;
         if (info?.role === "assistant" && info?.id) assistantMsgs.add(info.id);
+        if (info?.role === "user" && info?.id) userMsgs.add(info.id);
         return;
       }
 
       if (type === "message.part.updated") {
         const part = event.properties?.part;
+        const observer = await tracking;
+        if (part?.type === "text" && part.text && userMsgs.has(part.messageID) && !observedUsers.has(part.messageID)) {
+          observer.recordActivity({ surface: process.env.WMUX_SURFACE_ID, sessionId: part.sessionID, kind: "accepted", markers: observer.activityMarkers(part.text) });
+          observedUsers.add(part.messageID);
+        }
+        if (part?.type === "tool" && part.state?.status === "completed" && part.id && !completedTools.has(part.id)) {
+          observer.recordActivity({ surface: process.env.WMUX_SURFACE_ID, sessionId: part.sessionID, kind: "progress", tool: part.tool });
+          completedTools.add(part.id);
+        }
         if (part?.type === "text" && part.text && !part.synthetic && assistantMsgs.has(part.messageID)) {
           lastText.set(part.sessionID, part.text);
         }
@@ -134,14 +156,16 @@ export const TelegramPlugin = async ({ directory }) => {
         const body = (lastText.get(id) || "").trim();
         lastText.delete(id);
         if (!body) return;
-        await send(`🟠 opencode · ${label}\n\n${body}${surfaceMark(label, directory, body, id)}${await avisoPonte()}`);
+        const observer = await tracking;
+        await observer.withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: id, kind: "completed" }, async () => send(`🟠 opencode · ${label}\n\n${body}${surfaceMark(label, directory, body, id)}${await avisoPonte()}`));
         return;
       }
 
       if (type === "permission.updated") {
         const p = event.properties || {};
         const what = p.title || p.type || "precisa de voce";
-        await send(`🔔 opencode · ${label}\n${what}${surfaceMark(label, directory, what, p.sessionID)}${await avisoPonte()}`);
+        const observer = await tracking;
+        await observer.withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: p.sessionID, kind: "blocked" }, async () => send(`🔔 opencode · ${label}\n${what}${surfaceMark(label, directory, what, p.sessionID)}${await avisoPonte()}`));
       }
     },
   };

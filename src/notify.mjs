@@ -10,6 +10,7 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmS
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { connect } from "node:net";
+import { recordActivity, withActivityNotice, activityMarkers } from "./tracking.mjs";
 
 const HOME = homedir().split(String.fromCharCode(92)).join("/");
 const CONFIG = process.env.CLAUDE_TG_CONFIG || `${HOME}/.claude/telegram.json`;
@@ -134,8 +135,9 @@ const enviarUm = async (token, chatId, text, keyboard) => {
       ...(keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}),
     }),
   });
-  // Consumir o corpo devolve o socket ao undici em vez de deixa-lo preso.
-  try { await r.text(); } catch {}
+  // Only report an announcement as delivered when Telegram actually accepted it.
+  const result = await r.json();
+  if (!r.ok || !result.ok) throw new Error(`Telegram http ${r.status}: ${result.description || "envio recusado"}`);
   log(`telegram http ${r.status}`);
 };
 
@@ -165,7 +167,11 @@ const main = async () => {
   const stamp = join(STATE, `${sid}.txt`);
   const short = (process.env.WMUX_SURFACE_ID || "").replace(/^surf-/, "").slice(0, 8);
 
-  if (event === "UserPromptSubmit") { writeFileSync(stamp, String(Date.now())); return; }
+  if (event === "UserPromptSubmit") {
+    writeFileSync(stamp, String(Date.now()));
+    recordActivity({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "accepted", markers: activityMarkers(input.prompt) });
+    return;
+  }
 
   if (event === "Notification") {
     const msg = input.message || "precisa de voce";
@@ -182,7 +188,7 @@ const main = async () => {
       { text: "Nao", callback_data: `k:${short}:esc` },
     ]] : null;
     const corpo = `🔔 ${tag}${NL}${msg}${surfaceMark(label, msg, input.cwd, input.session_id)}${await avisoPonte()}`;
-    await send(cfg.botToken, cfg.chatId, corpo, keyboard);
+    await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "blocked" }, () => send(cfg.botToken, cfg.chatId, corpo, keyboard));
     return;
   }
 
@@ -193,12 +199,16 @@ const main = async () => {
     const phone = short ? join(STATE, `phone-${short}.txt`) : "";
     const fromPhone = phone && existsSync(phone);
     if (fromPhone) { try { rmSync(phone); } catch {} }
-    if (!fromPhone && elapsed < minTurn) { log(`pulou: ${Math.round(elapsed)}s < ${minTurn}s`); return; }
+    if (!fromPhone && elapsed < minTurn) {
+      log(`pulou: ${Math.round(elapsed)}s < ${minTurn}s`);
+      recordActivity({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "completed", silent: true });
+      return;
+    }
 
     const body = lastAssistantText(input.transcript_path) || "(turno terminou sem texto)";
     const secs = Number.isFinite(elapsed) ? ` · ${Math.round(elapsed)}s` : "";
     const corpo = `✅ ${tag}${secs}${NL}${NL}${body}${surfaceMark(label, body, input.cwd, input.session_id)}${await avisoPonte()}`;
-    await send(cfg.botToken, cfg.chatId, corpo);
+    await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "completed" }, () => send(cfg.botToken, cfg.chatId, corpo));
   }
 };
 

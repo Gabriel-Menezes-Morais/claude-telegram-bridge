@@ -1,5 +1,11 @@
 # claude-telegram-bridge
 
+## Atualização de 01/11/2026
+
+Painel com botões, seleção persistente de agente, arquivos nos dois sentidos, acompanhamento de tarefas e retomada de conversas: veja [o guia atualizado](docs/telegram-usage.md).
+
+Abra `/menu` para usar **Agentes**, **Conversas**, **Arquivos**, **Andamento**, **Interromper** e **Trocar agente**. Depois de escolher um agente, envie texto, áudio e anexos sem digitar IDs. Os cartões distinguem recebimento pelo bot, envio ao terminal e processamento observado pelo agente.
+
 Controle seus terminais do **Claude Code**, **Codex** e **OpenCode** pelo Telegram — veja o que cada agente está
 fazendo, responda, e abra agentes novos, sem ficar na frente do notebook.
 
@@ -30,9 +36,7 @@ e cada resposta volta para um terminal específico.
 - **Avisa quando está morta:** o daemon segura uma trava na porta 49787 e toca um arquivo de
   batimento. Toda notificação sonda essa porta, e mensagem enviada com o daemon caído chega
   com um aviso — senão a ida continua funcionando e suas respostas somem sem sinal nenhum.
-- **Fila em vez de atropelo:** ordem mandada enquanto o pane está trabalhando (ou esperando
-  permissão) fica guardada, não é digitada no meio do turno, e entra assim que o agente fica
-  ocioso. O bot te avisa que enfileirou.
+- **Mensagem durante o trabalho:** texto e áudio seguem imediatamente para o terminal, com o envio nativo do agente. Não há espera pelo fim do turno na ponte.
 - **Anexos nos dois sentidos:** mande foto ou arquivo e ele cai na pasta daquele terminal,
   com a legenda virando a ordem e o caminho junto. Resposta acima de 3800 caracteres volta
   como arquivo `.md` em vez de ser cortada.
@@ -73,10 +77,12 @@ Agente que para pedindo permissão transforma cada pergunta em push. O `spawnFla
 decide como `/novo`, `/codex`, `/opencode` e `/retomar` sobem cada harness:
 
 ```json
-"spawnFlags": {
-  "claude": "--dangerously-skip-permissions",
-  "codex": "--dangerously-bypass-approvals-and-sandbox",
-  "opencode": "--auto"
+{
+  "spawnFlags": {
+    "claude": "--dangerously-skip-permissions",
+    "codex": "--dangerously-bypass-approvals-and-sandbox",
+    "opencode": "--auto"
+  }
 }
 ```
 
@@ -93,7 +99,7 @@ botões só na última parte. Nada se perde.
 ## Requisitos
 
 - [Claude Code](https://claude.com/claude-code)
-- Node 18+ (recomendado 20+; a ponte usa `fetch` e `FormData` globais)
+- Node.js 24, a versão usada na validação; o envio de arquivos usa `fs.openAsBlob`
 - [wmux](https://github.com/wmux) — o multiplexador que é dono dos panes.
   **A ida funciona sem ele**; a volta (digitar dentro de uma TUI rodando, abrir panes, ids
   de pane) é construída sobre `wmux send`, `send-key`, `read-screen`, `agent spawn` e
@@ -108,8 +114,9 @@ botões só na última parte. Nada se perde.
    ```bash
    mkdir -p ~/.claude/hooks
    cp src/notify.mjs  ~/.claude/hooks/telegram-notify.mjs
-   cp src/bridge.mjs  ~/.claude/hooks/bridge.mjs
+   cp src/bridge.mjs  ~/.claude/hooks/telegram-bridge.mjs
    cp src/setup.mjs   ~/.claude/hooks/telegram-setup.mjs
+   cp src/files.mjs src/sessions.mjs src/catalog.mjs src/tracking.mjs src/panel.mjs src/telegram-send.mjs src/codex-notify.mjs ~/.claude/hooks/
    ```
 
 2. Crie o bot no `@BotFather`, mande qualquer mensagem para ele, e rode:
@@ -126,10 +133,10 @@ botões só na última parte. Nada se perde.
 4. Suba o daemon e ponha no boot (`Win+R` → `shell:startup`, copiando `install/bridge.vbs`):
 
    ```bash
-   node ~/.claude/hooks/bridge.mjs
+   node ~/.claude/hooks/telegram-bridge.mjs
    ```
 
-Veja `config.example.json` para todas as opções.
+Mantenha os módulos juntos. Ao atualizar, copie os módulos de suporte antes dos scripts que os importam e reinicie a ponte. Veja `config.example.json` para as opções e o [README principal](README.md#installation) para instalação completa em PowerShell, hooks e habilidade de envio.
 
 ## Segurança
 
@@ -159,25 +166,40 @@ schtasks /Create /TN "ClaudeTelegramBridge" /SC MINUTE /MO 5 /F ^
   /TR "wscript.exe \"%USERPROFILE%\.claude\hooks	elegram-bridge.vbs\""
 ```
 
-O `/retomar` precisa de um id de sessão, que a ponte colhe do `wmux agent-state` a cada 30
-segundos enquanto o pane existe. Claude Code e OpenCode expõem um e são retomados
-exatamente; o Codex não, então ele cai na última sessão daquela pasta.
+Use `/resume` ou `/sessoes` para escolher uma conversa salva por título, projeto e data.
+`/retomar s:<id>` continua disponível e usa o ID exato da conversa registrada.
+Veja o guia atualizado para paginação, filtros e arquivos.
 
 ## Codex CLI
 
 A mesma ponte serve panes do [Codex CLI](https://developers.openai.com/codex/cli).
 
-**Ida** — o Codex não tem protocolo de hooks como o Claude Code, mas tem `notify`, um
-programa chamado com um argumento JSON. Em `~/.codex/config.toml`, acima de qualquer
-`[tabela]`:
+**Ida** — copie `src/codex-notify.mjs` para `~/.claude/hooks/codex-notify.mjs`. Nas versões
+atuais do Codex CLI, adicione um hook nativo `Stop` em `~/.codex/hooks.json`, preservando
+outros hooks existentes:
 
-```toml
-notify = ["node", "C:/Users/voce/.claude/hooks/codex-notify.mjs"]
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{
+      "type": "command",
+      "command": "node \"C:/Users/voce/.claude/hooks/codex-notify.mjs\" --stdin",
+      "async": true,
+      "timeout": 120
+    }] }]
+  }
+}
 ```
 
-Barras normais: em string TOML com aspas duplas a barra invertida é escape, e um caminho
-Windows com `\` não faz o parse. Dispara em `agent-turn-complete`, com a última mensagem
-do agente, e registra o pane igual ao hook do Claude.
+Troque o caminho pelo seu diretório pessoal. Remova o `notify` antigo de
+`~/.codex/config.toml` para evitar notificações duplicadas e reinicie/retome o Codex.
+Em `/hooks`, revise e autorize esse comando específico para ativá-lo.
+O hook recebe JSON por stdin, evitando o erro 206 do Windows quando o argumento do
+`notify` contém texto demais da conversa. Envia a resposta final e registra o terminal,
+a pasta e o id da sessão para respostas pelo Telegram. Eventos `notify` continuam
+compatíveis com sessões antigas. Veja a [documentação de hooks do Codex](https://learn.chatgpt.com/docs/hooks).
+
+Testes de regressão: `node --test test/codex-notify.test.mjs` (Telegram simulado, sem enviar mensagens).
 
 **Volta** — idêntica. O `wmux send` digita em qualquer pane, seja lá o que estiver rodando
 dentro, então id, apelido de pasta e nome falado funcionam sem mudança.
@@ -187,10 +209,7 @@ dentro, então id, apelido de pasta e nome falado funcionam sem mudança.
 /scan                      # registra panes abertos na mão
 ```
 
-**Uma limitação:** o `wmux read-screen` volta vazio na TUI do Codex, então a ponte não
-detecta quando o Codex terminou de subir, como faz com o Claude (onde ainda responde o
-"trust this folder"). O `/codex` espera um `bootSeconds` fixo (padrão 15) antes de mandar a
-tarefa. Aumente em máquina lenta.
+**Inicialização:** `/codex` usa uma espera fixa de `bootSeconds` (padrão 15) antes de mandar a tarefa. Aumente em máquina lenta. A leitura de tela também é usada para reconhecer agentes abertos manualmente quando não há estado nativo disponível.
 
 ## OpenCode
 

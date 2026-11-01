@@ -1,247 +1,291 @@
 # claude-telegram-bridge
 
-Drive your **Claude Code**, **Codex** and **OpenCode** terminals from Telegram — see what every agent is doing, reply,
-and spawn new agents, without sitting in front of the laptop.
+Control Claude Code, Codex and OpenCode terminals from Telegram. Send text, voice notes and files, follow ongoing work, receive generated documents and resume saved conversations.
 
-Claude Code's own Remote Control ties push to the Claude account logged into the phone app.
-If you work across several accounts, you end up switching accounts all day. This bridge is
-account-agnostic: every terminal on the machine, under any account, reports to one Telegram
-chat, and every reply is routed back to a specific terminal.
+The bridge runs on your computer and uses the wmux CLI to reach each terminal. Agent hooks send notifications to one configured Telegram chat. Different agent accounts can share that chat.
 
+[Leia em português](README.pt-BR.md) · [Guia de uso em português](docs/telegram-usage.md)
+
+## Mobile panel
+
+Send `/menu` or `/start` to open the persistent keyboard:
+
+| Button | Action |
+| --- | --- |
+| Agentes | Choose an active agent |
+| Conversas | Browse and resume saved conversations |
+| Arquivos | Browse project documents and request an attachment |
+| Andamento | Check delivery status and observed activity |
+| Interromper | Send Esc without closing the chosen terminal |
+| Trocar agente | Change the destination of your next messages |
+
+Once you choose an agent, text, voice notes and attachments go to it without an ID prefix. The panel shows the destination and preserves your selection across bridge restarts. If the terminal closes or changes agent/conversation, select it again.
+
+Explicit targets take precedence over the selection:
+
+1. `s:<id> message` or `@project message`.
+2. A reply to a notification or attachment caption containing `[s:<id>]`.
+3. A recognized agent name at the beginning of the message.
+4. The agent selected in the panel.
+
+With `requireTarget: true`, messages without a recognized or selected destination are refused. Ambiguous names are not silently assigned to another agent. Spoken names use approximate matching to handle transcription errors.
+
+## Delivery and ongoing work
+
+Each instruction submitted to a terminal gets an updated status card:
+
+| Stage | Evidence |
+| --- | --- |
+| Recebido pelo bot | The bridge received the instruction |
+| Enviado ao terminal | wmux acknowledged the text and submission keys |
+| Agente processando | A matching prompt hook, or a matching conversation entry followed by agent activity |
+
+A terminal that was already busy is not proof that it received a new instruction. Without a matching signal, the card stays at the terminal-delivery stage.
+
+Messages are submitted while the agent is working. The bridge does not hold them until the turn ends. Codex uses Enter for the active turn; a working Claude uses its native send-now shortcut. Claude may move work to the background or interrupt its response, depending on what it is doing.
+
+If text was pasted but submission was not confirmed, `/enviar s:<id>` submits the existing draft. The bridge does not automatically paste it again. Answer pending permission prompts before sending a new instruction.
+
+The monitor checks local signals every 15 seconds, aggregates completed-tool progress with at least two minutes between updates, and alerts after ten minutes without observed activity during work. Silence can also mean a long operation. Offline wmux, closed terminals and replaced conversations are handled separately. Existing hook notices for permission requests and completed turns are not repeated.
+
+## Files in both directions
+
+Send a PDF, spreadsheet, video, photo or other document by replying to an agent notification with the attachment. You can also select the agent first, or add a caption such as `s:<id> analyze this file`.
+
+The original file is saved under `telegram-anexos` in the project folder, and its path accompanies the instruction. Filenames are sanitized and existing files are not overwritten.
+
+To receive a generated file, ask the agent to create it and send it through Telegram. The installed skill and instructions attached to Telegram prompts explain the CLI:
+
+```powershell
+node "$HOME/.claude/hooks/telegram-send.mjs" "C:/project/report.pdf" --caption "Requested report"
 ```
-  terminal ──Stop/Notification hook──▶ Telegram  ("✅ myapp · 84s  <what the agent said>")
-  terminal ◀──wmux send + Enter────── Telegram  ("myapp, run the tests"  — text or voice)
+
+The same command sends Excel files, CSVs and other documents. MP4 files are sent as playable videos. The configured chat and credentials are read locally.
+
+**Arquivos** lists recent project documents with names, sizes, dates and resend buttons. **Trocar projeto** opens other known projects. Confirmed CLI sends are recorded too, including artifacts outside the project folder. A file that changed after opening the list requires a catalogue refresh before resending.
+
+Scanning is bounded and skips hidden, dependency, build and incoming-attachment directories. It does not recursively scan the entire home directory. These are recent project artifacts, without assuming every file was created by an agent.
+
+The public Bot API supports new uploads up to 50 MB and bot downloads up to 20 MB. For larger files, `telegramApiBase` can point to an official local Bot API server, with uploads up to 2,000 MB and downloads without the public 20 MB cap. That server needs a separate installation.
+
+## Saved conversations
+
+`/resume` and `/sessoes` show saved Claude and Codex conversations with titles, folders, dates and buttons. Lists have pagination and filters:
+
+```text
+/sessoes claude
+/sessoes codex project-name
+/resume codex <conversation-id>
+/retomar s:<old-terminal-id>
 ```
 
----
-
-## What it does
-
-- **Out:** when a Claude Code turn ends (longer than `minTurnSeconds`) or an agent stops for
-  permission, the agent's last message lands in your Telegram.
-- **Back:** you answer from the phone and the text is typed into that exact terminal and
-  submitted — as if you had typed it.
-- **Addressing:** every message carries `[s:<id>]`. Reply to it, or start your message with
-  `s:<id>`, `@folder`, or simply the terminal's name when speaking.
-- **Permission buttons:** a permission stop arrives with Yes / Yes always / No as inline buttons.
-  One tap sends the keystroke to that pane and the buttons are removed, so the same question
-  cannot be answered twice.
-- **Voice:** send a voice note. It is transcribed (OpenAI Whisper), echoed back as
-  `Ouvi: ...` so you can check it, then routed like any other message.
-- **Fuzzy names:** speech-to-text mangles names ("claude" → "Cláudio"). Routing uses edit
-  distance, so the terminal is still found.
-- **It tells you when it is dead:** the daemon holds a lock on port 49787 and touches a
-  heartbeat file. Every notification probes that port, and a message sent while the daemon is
-  down carries a warning — otherwise the outbound half keeps working and your replies vanish
-  with nothing to show for it.
-- **Queue instead of interrupting:** an order sent while the pane is working (or waiting on
-  a permission) is held, not typed into a running turn, and delivered the moment the agent
-  goes idle. You are told it was queued.
-- **Attachments both ways:** send a photo or a file and it lands in that terminal's folder,
-  with the caption as the order and the path appended. An answer over 3800 characters comes
-  back as a `.md` file instead of being truncated.
-- **Spawning:** `/novo myapp | run the tests` opens a new Claude pane in that folder,
-  answers the "trust this folder" prompt, waits for the TUI, and sends the task.
+Resuming uses the exact saved conversation ID. An already-open conversation points to its existing terminal. Conversations saved before installing the bridge can appear. Subagent transcripts and archived Codex sessions are excluded; sessions are not automatically unarchived.
 
 ## Bot commands
 
-| Command | Does |
+| Command | Action |
 | --- | --- |
-| `/status` | panel: who is running, who is waiting on you, last line of each |
-| `/parar s:<id>` | send Esc — interrupt without killing the terminal |
-| `/diff s:<id> [file]` | what the agent actually changed, not what it says it changed |
-| `/tela s:<id>` | last 25 lines of that pane |
-| `/retomar s:<id>` | reopen a closed terminal on the same session |
-| `/panes` | list live terminals with their ids |
-| `/pastas [filter]` | list project folders you can spawn into |
-| `/novo <folder> \| <task>` | new Claude terminal in that folder, already working |
-| `/nome s:<id> <alias>` | give a terminal a name that is easy to say out loud |
-| `/codex <folder> \| <task>` | the same, with Codex CLI |
-| `/opencode <folder> \| <task>` | the same, with OpenCode |
-| `/scan` | register panes you opened by hand |
-| `/matar s:<id>` | kill that terminal |
-| `/ajuda` | the list above |
+| `/menu`, `/painel`, `/start` | Open the panel |
+| `/agentes`, `/trocar` | Choose the destination agent |
+| `/panes`, `/terminais` | List active agent terminals |
+| `/status`, `/andamento` | Inspect agent state or tracked activity |
+| `/sessoes [claude\|codex] [filter]` | Browse saved conversations |
+| `/resume [agent] <id>` | Resume a saved conversation |
+| `/retomar s:<id>` | Resume an old terminal's registered conversation |
+| `/arquivos [project-filter]` | Browse project artifacts |
+| `/arquivo s:<id> <path>` | Receive a specific file |
+| `/enviar s:<id>` | Submit an existing draft |
+| `/parar s:<id>` | Interrupt with Esc |
+| `/diff s:<id> [file]` | Inspect Git changes |
+| `/tela s:<id>` | Read the last 25 terminal lines |
+| `/pastas [filter]` | Find project folders |
+| `/novo <folder> \| <task>` | Start Claude in that folder |
+| `/codex <folder> \| <task>` | Start Codex in that folder |
+| `/opencode <folder> \| <task>` | Start OpenCode in that folder |
+| `/nome s:<id> <alias>` | Give a terminal a spoken alias |
+| `/scan` | Refresh active-agent registration |
+| `/matar s:<id>` | Terminate a bridge-managed agent |
+| `/ajuda`, `/help` | Show command help |
 
-Addressing a terminal, best first on a phone:
-
-1. **Reply** to one of its notifications — the id travels in the quoted text.
-2. Prefix: `s:eb2ac583 run the tests` or `@myapp run the tests`.
-3. Speak the name first: *"myapp, run the tests"* — the name is stripped, the task is sent.
-
-With `requireTarget: true` a message with no target is refused instead of guessed. That
-matters once three terminals are running.
-
-## Spawn flags
-
-An agent that stops to ask permission turns every question into a push. `spawnFlags`
-decides how `/novo`, `/codex`, `/opencode` and `/retomar` start a harness:
-
-```json
-"spawnFlags": {
-  "claude": "--dangerously-skip-permissions",
-  "codex": "--dangerously-bypass-approvals-and-sandbox",
-  "opencode": "--auto"
-}
-```
-
-It ships empty, and empty means the agent asks. Filling it means a message from your
-phone runs whatever the agent decides to run, with no prompt in between — worth it when
-you are away from the machine, not something to turn on by accident.
-
-## Message length
-
-Telegram caps a message at 4096 characters. Long answers are split on blank lines and
-sent as `(1/3)`, `(2/3)`, `(3/3)` rather than truncated, with the footer and any buttons
-on the last part only. Nothing is lost.
+Commands and button labels are currently in Portuguese.
 
 ## Requirements
 
-- [Claude Code](https://claude.com/claude-code)
-- Node 18+ (Node 20+ recommended; the bridge uses global `fetch` and `FormData`)
-- [wmux](https://github.com/wmux) — the terminal multiplexer that owns the panes.
-  **The outbound half works without it**; the return half (typing into a running TUI,
-  spawning panes, pane ids) is built on `wmux send`, `send-key`, `read-screen`,
-  `agent spawn` and `$WMUX_SURFACE_ID`.
-- A Telegram bot from [@BotFather](https://t.me/BotFather) (free)
-- Optional, for voice: an OpenAI API key (~US$0.006 per audio minute)
+- Windows with wmux and the agent CLIs you intend to use.
+- Node.js 24, the version used for validation. Binary uploads use `fs.openAsBlob`.
+- A Telegram bot created with [BotFather](https://t.me/BotFather).
+- An OpenAI API key if you want voice transcription.
 
-## Install
+Notification hooks can send messages without wmux. Terminal delivery, live-agent discovery, spawning and interruption require wmux.
 
-1. Copy the scripts:
+## Installation
 
-   ```bash
-   mkdir -p ~/.claude/hooks
-   cp src/notify.mjs  ~/.claude/hooks/telegram-notify.mjs
-   cp src/bridge.mjs  ~/.claude/hooks/bridge.mjs
-   cp src/setup.mjs   ~/.claude/hooks/telegram-setup.mjs
-   ```
+Run these PowerShell commands from the repository:
 
-2. Create a bot with `@BotFather`, send it any message, then:
+```powershell
+$bridgeHooks = Join-Path $HOME ".claude/hooks"
+New-Item -ItemType Directory -Path $bridgeHooks -Force | Out-Null
 
-   ```bash
-   node ~/.claude/hooks/telegram-setup.mjs <BOT_TOKEN>
-   ```
+foreach ($name in @("files.mjs", "sessions.mjs", "catalog.mjs", "tracking.mjs", "panel.mjs", "telegram-send.mjs", "codex-notify.mjs")) {
+    Copy-Item -LiteralPath (Join-Path "src" $name) -Destination (Join-Path $bridgeHooks $name) -Force
+}
+Copy-Item src/bridge.mjs (Join-Path $bridgeHooks "telegram-bridge.mjs") -Force
+Copy-Item src/notify.mjs (Join-Path $bridgeHooks "telegram-notify.mjs") -Force
+Copy-Item src/setup.mjs (Join-Path $bridgeHooks "telegram-setup.mjs") -Force
+```
 
-   It finds your `chat_id` on its own and writes `~/.claude/telegram.json`.
+Keep the supporting modules together. The daemon, file CLI and notification scripts import them.
 
-3. Register the hooks in `~/.claude/settings.json` (three events, **not** `async`, because
-   the process exits before an async fetch completes):
+### Bot configuration
 
-   ```json
-   {
-     "hooks": {
-       "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node \"<HOME>/.claude/hooks/telegram-notify.mjs\"", "async": true }] }],
-       "Stop":             [{ "hooks": [{ "type": "command", "command": "node \"<HOME>/.claude/hooks/telegram-notify.mjs\"", "timeout": 20 }] }],
-       "Notification":     [{ "hooks": [{ "type": "command", "command": "node \"<HOME>/.claude/hooks/telegram-notify.mjs\"", "timeout": 20 }] }]
-     }
-   }
-   ```
+Create the bot, send it a message, then run setup before starting the daemon:
 
-4. Start the daemon, and add it to startup (`Win+R` → `shell:startup`):
+```powershell
+node "$HOME/.claude/hooks/telegram-setup.mjs" "<BOT_TOKEN>"
+```
 
-   ```bash
-   node ~/.claude/hooks/bridge.mjs     # or: copy install/bridge.vbs into shell:startup
-   ```
+Setup finds the chat ID and writes `~/.claude/telegram.json`. See [config.example.json](config.example.json) for project roots, wmux location and transcription options.
 
-See `config.example.json` for every option.
+### Claude Code hooks
+
+Merge these entries into `~/.claude/settings.json`, preserving other hooks. Replace `C:/Users/you` with your home directory.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{
+      "type": "command",
+      "command": "node \"C:/Users/you/.claude/hooks/telegram-notify.mjs\"",
+      "async": true,
+      "timeout": 15
+    }] }],
+    "Stop": [{ "hooks": [{
+      "type": "command",
+      "command": "node \"C:/Users/you/.claude/hooks/telegram-notify.mjs\"",
+      "timeout": 20
+    }] }],
+    "Notification": [{ "hooks": [{
+      "type": "command",
+      "command": "node \"C:/Users/you/.claude/hooks/telegram-notify.mjs\"",
+      "timeout": 20
+    }] }]
+  }
+}
+```
+
+Keep Claude `Stop` and `Notification` synchronous so their requests can finish. `UserPromptSubmit` records timing and acceptance markers locally.
+
+### Codex hooks
+
+Merge a native Stop hook into `~/.codex/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{
+      "type": "command",
+      "command": "node \"C:/Users/you/.claude/hooks/codex-notify.mjs\" --stdin",
+      "async": true,
+      "timeout": 120
+    }] }]
+  }
+}
+```
+
+Review and trust the command in Codex `/hooks`, then restart or resume the CLI. Remove a legacy `notify` entry from `~/.codex/config.toml` if it would duplicate notifications. The notifier still accepts legacy events for older sessions.
+
+JSON travels through stdin, avoiding Windows argument-length error 206. See the [Codex hooks documentation](https://learn.chatgpt.com/docs/hooks).
+
+### OpenCode and the file-send skill
+
+To enable OpenCode notifications:
+
+```powershell
+$pluginDirectory = Join-Path $HOME ".config/opencode/plugin"
+New-Item -ItemType Directory -Path $pluginDirectory -Force | Out-Null
+Copy-Item src/opencode-plugin.js (Join-Path $pluginDirectory "telegram.js") -Force
+```
+
+The plugin loads on the next OpenCode start and imports the installed `tracking.mjs`.
+
+Install the file-send skill for Claude and Codex:
+
+```powershell
+foreach ($directory in @("$HOME/.claude/skills/telegram-files", "$HOME/.codex/skills/telegram-files")) {
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    Copy-Item docs/telegram-files-SKILL.md (Join-Path $directory "SKILL.md") -Force
+}
+```
+
+### Startup and recovery
+
+```powershell
+node "$HOME/.claude/hooks/telegram-bridge.mjs"
+```
+
+Send `/menu` to the bot. For hidden Windows startup, copy [install/bridge.vbs](install/bridge.vbs) to the folder opened by `Win+R`, `shell:startup`. For recovery, copy it to `~/.claude/hooks/telegram-bridge.vbs` and configure Task Scheduler to run that script with `wscript.exe` every five minutes.
+
+The listener on `127.0.0.1:49787` prevents two local daemon instances. The heartbeat is updated every 30 seconds.
+
+When updating an installation, back up the installed files, copy supporting modules before their importing scripts, and restart the bridge.
 
 ## Configuration
 
 | Key | Meaning |
 | --- | --- |
-| `botToken`, `chatId` | written by `setup.mjs`; only this chat is ever obeyed |
-| `minTurnSeconds` | turns shorter than this do not notify (default 15). A turn that started from Telegram always answers back, however short |
-| `requireTarget` | `true` refuses an unaddressed message instead of using the last terminal |
-| `openaiKey`, `transcribeModel`, `transcribeLang` | voice transcription; omit to disable |
-| `wmuxCli` | path to `wmux.js`; falls back to `$WMUX_CLI` and the default install |
-| `projectRoots` | where `/pastas` and `/novo` look for folders; git repos rank first |
+| `botToken`, `chatId` | Bot credentials and the chat allowed to control the bridge |
+| `requireTarget` | Refuse messages without an explicit, recognized or selected destination |
+| `minTurnSeconds` | Claude notification threshold, default 15 seconds; Telegram-origin turns answer even when shorter |
+| `openaiKey`, `transcribeModel`, `transcribeLang` | Optional voice transcription |
+| `wmuxCli` | Path to `wmux.js`, with environment/default fallbacks |
+| `projectRoots` | Folders searched by `/pastas` and spawn commands |
+| `bootSeconds` | Codex/OpenCode task-submission startup wait, default 15 seconds |
+| `spawnFlags` | Per-agent flags; absent flags keep each CLI's normal approval behavior |
+| `telegramApiBase` | Optional root URL of a local Bot API server |
 
-Changes are picked up on the next message — no restart.
+Configuration is reloaded on incoming updates. Restart after changing the wmux CLI path or project roots, which are resolved at startup.
+
+Long agent responses are split into Telegram messages. Long command output can be sent as a Markdown document. Reply to the last part of a split response to use its destination footer.
+
+## Local state and diagnostics
+
+State lives under `~/.claude`:
+
+| File or directory | Purpose |
+| --- | --- |
+| `telegram-panel.json` | Selected destination |
+| `telegram-tasks.json` | Receipts and activity watchers |
+| `telegram-activity/` | Hook observations consumed by the monitor |
+| `telegram-artifacts.json` | Confirmed file-send catalogue |
+| `telegram-surfaces.json` | Terminal and conversation metadata |
+| `telegram-bridge.offset` | Polling cursor |
+| `telegram-bridge.heartbeat` | Daemon presence |
+| `telegram-hook.log`, `telegram-bridge.log` | Notification and routing diagnostics |
+
+Logs and terminal metadata can contain snippets of prompts or responses. The activity tracker stores markers, statuses, timestamps and tool names, without storing transcript bodies.
+
+Operational limits:
+
+- Successful wmux writes confirm terminal delivery. Agent processing needs a separate signal.
+- Starting Codex/OpenCode still uses a fixed boot delay. Screen reading is also used to recognize active manual terminals.
+- The project scan has depth and entry limits. Use the send CLI or `/arquivo` for a specific artifact outside them.
+- Uploads with lost acknowledgements are not retried automatically, to avoid duplicate attachments.
+- `/matar` needs a managed agent ID; the interruption controls send Esc to an existing terminal.
 
 ## Security
 
-- Only messages from the configured `chat_id` are executed. Anyone else who finds the bot
-  is logged and ignored.
-- A message from Telegram is **typed into a terminal running an AI agent**. Treat the bot
-  token like a shell credential: whoever holds it can drive your machine.
-- The token lives in `~/.claude/telegram.json`, which `.gitignore` excludes. If it ever
-  leaks, revoke it in `@BotFather` and re-run `setup.mjs`.
+Only updates from the configured chat are acted on. If you configure a group, its members share that control. Use a trusted chat and protect the bot token, transcription key and local configuration.
 
-## Debugging
+Instructions reach agents running with their configured permissions. Review `spawnFlags` before enabling approval-bypass flags. Credentials, local runtime state and incoming attachments do not belong in Git.
 
-Two logs, both under `~/.claude`:
+## Tests
 
-- `telegram-hook.log` — did the hook fire, was the turn too short, what did Telegram answer
-- `telegram-bridge.log` — every message received, how it was routed, every reply sent
-
-Three failures worth knowing about, all found the hard way:
-
-- **Node on Windows refuses to `spawn` a `.cmd`** — call `node wmux.js` directly, not the shim.
-- **`send-key` takes the key first:** `send-key enter --surface <id>`.
-- **An `async` Stop hook is killed** before its HTTP request finishes. Keep it synchronous.
-
-### Keeping the daemon up
-
-The lock means a second instance exits immediately, which makes a dumb supervisor enough.
-On Windows, one scheduled task every five minutes covers both boot and crash:
-
-```
-schtasks /Create /TN "ClaudeTelegramBridge" /SC MINUTE /MO 5 /F ^
-  /TR "wscript.exe \"%USERPROFILE%\.claude\hooks	elegram-bridge.vbs\""
+```powershell
+node --test test/*.test.mjs
 ```
 
-`/retomar` needs a session id, which the bridge harvests from `wmux agent-state` every 30
-seconds while a pane is alive. Claude Code and OpenCode expose one and are resumed exactly;
-Codex does not, so it falls back to the last session in that folder.
-
-## Codex CLI
-
-The same bridge drives [Codex CLI](https://developers.openai.com/codex/cli) panes.
-
-**Out** — Codex has no hook protocol like Claude Code's, but it has `notify`, a program it
-calls with one JSON argument. Add to `~/.codex/config.toml`, above any `[table]`:
-
-```toml
-notify = ["node", "C:/Users/you/.claude/hooks/codex-notify.mjs"]
-```
-
-Forward slashes: in a double-quoted TOML string a backslash is an escape, so a Windows path
-with `\` fails to parse. It fires on `agent-turn-complete`, carrying the last assistant
-message, and registers the pane exactly like the Claude hook does.
-
-**Back** — identical. `wmux send` types into any pane, whatever is running inside it, so
-addressing by id, folder alias or spoken name works unchanged.
-
-```
-/codex myapp | fix the failing test
-/scan                      # register panes you opened by hand
-```
-
-**One limitation:** `wmux read-screen` returns an empty buffer for Codex's TUI, so the
-bridge cannot detect when Codex finished booting the way it does for Claude (where it also
-answers the "trust this folder" prompt). `/codex` waits a fixed `bootSeconds` (default 15)
-before sending the task. Raise it on a slow machine.
-
-## OpenCode
-
-Also supported. OpenCode has neither process hooks nor a `notify` program — it has a
-plugin that receives the session event stream. Copy `src/opencode-plugin.js` to
-`~/.config/opencode/plugin/telegram.js`; it is picked up on the next start.
-
-It listens to `session.idle` (turn finished) and `permission.updated` (waiting on you), and
-cross-references `message.updated` to keep the assistant's text apart from your own — a text
-part does not carry a role, so without that cross-reference the bridge would send your own
-prompt back to you.
-
-```
-/opencode myapp | refactor this module
-```
-
+The suite uses temporary homes, a simulated Telegram API, wmux command fixtures and an injected clock. It covers file transfers, routing, active terminals, exact session resumption, panel selection, safe catalogue resends, hook observation, status correlation, progress and inactivity alerts. It does not send production Telegram messages or prompts to your agents.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
-
----
-
-🇧🇷 [Leia em português](README.pt-BR.md)
+MIT. See [LICENSE](LICENSE).

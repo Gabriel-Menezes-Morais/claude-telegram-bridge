@@ -1,12 +1,13 @@
-// Codex CLI -> Telegram. O Codex chama este programa com UM argumento JSON
-// (config.toml: notify = ["node", "<este arquivo>"]), diferente do Claude Code,
-// que manda o evento por stdin. Evento usado: agent-turn-complete.
+// Codex CLI -> Telegram. Use o hook Stop com --stdin em ~/.codex/hooks.json.
+// JSON por stdin evita o limite de argumentos do Windows (erro 206).
+// Mantem compatibilidade com notify/agent-turn-complete de sessoes antigas.
 //
 // Esta hook NAO chama process.exit: encerrar a forca enquanto o undici desmonta
 // o socket derruba o processo com assercao do libuv (UV_HANDLE_CLOSING).
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { connect } from "node:net";
+import { withActivityNotice } from "./tracking.mjs";
 
 const HOME = homedir().split(String.fromCharCode(92)).join("/");
 const CONFIG = process.env.CLAUDE_TG_CONFIG || `${HOME}/.claude/telegram.json`;
@@ -18,7 +19,7 @@ const log = (m) => { try { appendFileSync(LOG, `${new Date().toISOString()} [cod
 // Nome da pasta, com barra normal ou invertida.
 const nomeDaPasta = (p) => String(p).split(String.fromCharCode(92)).join("/").split("/").filter(Boolean).pop();
 
-const surfaceMark = (label, cwd, lastMsg) => {
+const surfaceMark = (label, cwd, lastMsg, sessionId) => {
   const full = process.env.WMUX_SURFACE_ID || "";
   if (!full) return "";
   const short = full.replace(/^surf-/, "").slice(0, 8);
@@ -29,6 +30,7 @@ const surfaceMark = (label, cwd, lastMsg) => {
       surface: full,
       label,
       agent: "codex",
+      ...(sessionId ? { sessionId } : {}),
       cwd: cwd || undefined,
       at: Date.now(),
       lastMsg: String(lastMsg || "").slice(0, 160),
@@ -98,24 +100,32 @@ const partir = (texto, limite = 3900) => {
 };
 
 const main = async () => {
-  const payload = JSON.parse(process.argv[2] || "{}");
-  const type = payload.type || "?";
-  log(`evento=${type}`);
-  if (type !== "agent-turn-complete") return;
+  let input = process.argv[2] || "{}";
+  if (input === "--stdin") {
+    process.stdin.setEncoding("utf8");
+    input = "";
+    for await (const chunk of process.stdin) input += chunk;
+  }
+  const payload = JSON.parse(input || "{}");
+  const type = payload.hook_event_name || payload.type || "?";
+  const sessionId = payload.session_id || payload["thread-id"];
+  log(`evento=${type} session=${sessionId || "?"} surface=${process.env.WMUX_SURFACE_ID || "?"}`);
+  if (type !== "Stop" && type !== "agent-turn-complete") return;
 
   if (!existsSync(CONFIG)) { log("sem config"); return; }
   const cfg = JSON.parse(readFileSync(CONFIG, "utf8"));
   if (!cfg.botToken || !cfg.chatId) { log("config incompleto"); return; }
 
-  const cwd = process.cwd();
+  const cwd = payload.cwd || process.cwd();
   const label = nomeDaPasta(cwd) || "codex";
-  const body = (payload["last-assistant-message"] || "(turno terminou sem texto)").trim();
+  const body = (payload.last_assistant_message || payload["last-assistant-message"] || "(turno terminou sem texto)").trim();
   const asked = (payload["input-messages"] || []).join(" ").slice(0, 80);
 
   const cabeca = `🤖 codex · ${label}${asked ? `${NL}↳ ${asked}` : ""}`;
-  const texto = `${cabeca}${NL}${NL}${body}${surfaceMark(label, cwd, body)}${await avisoPonte()}`;
+  const texto = `${cabeca}${NL}${NL}${body}${surfaceMark(label, cwd, body, sessionId)}${await avisoPonte()}`;
 
   const partes = partir(texto);
+  await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId, kind: "completed" }, async () => {
   for (let i = 0; i < partes.length; i++) {
     const marca = partes.length > 1 ? `(${i + 1}/${partes.length})${NL}` : "";
     const r = await fetchRetry(`https://api.telegram.org/bot${cfg.botToken}/sendMessage`, {
@@ -128,9 +138,11 @@ const main = async () => {
       }),
     });
     // Consumir o corpo devolve o socket ao undici em vez de deixa-lo preso.
-    try { await r.text(); } catch {}
-    log(`telegram http ${r.status} (parte ${i + 1}/${partes.length})`);
+    const result = await r.json();
+    if (!r.ok || !result.ok) throw new Error(`Telegram http ${r.status}: ${result.description || "envio recusado"}`);
+    log(`telegram http ${r.status} message_id=${result.result?.message_id} (parte ${i + 1}/${partes.length})`);
   }
+  });
 };
 
 try {
