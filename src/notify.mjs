@@ -10,7 +10,8 @@ import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, rmS
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { connect } from "node:net";
-import { recordActivity, withActivityNotice, activityMarkers } from "./tracking.mjs";
+import { recordActivity, withActivityNotice, activityMarkers, finalAnswerHash, finalAnswerParts } from "./tracking.mjs";
+import { createNotificationTransport } from "./notifier-transport.mjs";
 
 const HOME = homedir().split(String.fromCharCode(92)).join("/");
 const CONFIG = process.env.CLAUDE_TG_CONFIG || `${HOME}/.claude/telegram.json`;
@@ -63,21 +64,6 @@ const surfaceMark = (label, lastMsg, cwd, sessionId) => {
   return `${NL}${NL}Responda esta mensagem para falar com este terminal [s:${short}]`;
 };
 
-// A primeira conexao nesta rede costuma estourar; falhar rapido e repetir chega
-// antes de esperar o timeout longo do undici.
-const fetchRetry = async (url, opts, tries = 4) => {
-  let last;
-  for (let i = 0; i < tries; i++) {
-    const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), 8000);
-    try { return await fetch(url, { ...opts, signal: ac.signal }); }
-    catch (e) { last = e; log(`rede falhou (${i + 1}/${tries}): ${e.cause?.code || e.name}`); }
-    finally { clearTimeout(t); }
-    await new Promise((r) => setTimeout(r, 700 * (i + 1)));
-  }
-  throw last;
-};
-
 // A ponte viva mantem a trava na 49787. Sem ela a notificacao ainda chega, mas
 // resposta sua nao volta — e voce so descobriria tentando.
 const pontePerto = () => new Promise((res) => {
@@ -124,29 +110,13 @@ const partir = (texto, limite = 3900) => {
   return partes;
 };
 
-const enviarUm = async (token, chatId, text, keyboard) => {
-  const r = await fetchRetry(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: text.slice(0, 4096),
-      disable_web_page_preview: true,
-      ...(keyboard ? { reply_markup: { inline_keyboard: keyboard } } : {}),
-    }),
-  });
-  // Only report an announcement as delivered when Telegram actually accepted it.
-  const result = await r.json();
-  if (!r.ok || !result.ok) throw new Error(`Telegram http ${r.status}: ${result.description || "envio recusado"}`);
-  log(`telegram http ${r.status}`);
-};
-
-const send = async (token, chatId, text, keyboard) => {
+const send = async (transport, text, keyboard) => {
   const partes = partir(text);
   for (let i = 0; i < partes.length; i++) {
     const marca = partes.length > 1 ? `(${i + 1}/${partes.length})${NL}` : "";
     // Botoes so na ultima parte, senao a mesma pergunta apareceria tres vezes.
-    await enviarUm(token, chatId, marca + partes[i], i === partes.length - 1 ? keyboard : null);
+    const result = await transport.sendMessage(marca + partes[i], i === partes.length - 1 ? keyboard : null);
+    log(`telegram http ${result.status}`);
   }
 };
 
@@ -158,11 +128,12 @@ const main = async () => {
   if (!existsSync(CONFIG)) { log("sem config"); return; }
   const cfg = JSON.parse(readFileSync(CONFIG, "utf8"));
   if (!cfg.botToken || !cfg.chatId) { log("config incompleto"); return; }
+  const transport = createNotificationTransport({ cfg, log });
   const minTurn = cfg.minTurnSeconds ?? 15;
 
   const sid = String(input.session_id || "sem-id");
   const label = basename(input.cwd || "?");
-  const tag = `${label} · ${sid.slice(0, 6)}`;
+  const tag = `${label.slice(0, 160)} · ${sid.slice(0, 6)}`;
   mkdirSync(STATE, { recursive: true });
   const stamp = join(STATE, `${sid}.txt`);
   const short = (process.env.WMUX_SURFACE_ID || "").replace(/^surf-/, "").slice(0, 8);
@@ -188,7 +159,7 @@ const main = async () => {
       { text: "Nao", callback_data: `k:${short}:esc` },
     ]] : null;
     const corpo = `🔔 ${tag}${NL}${msg}${surfaceMark(label, msg, input.cwd, input.session_id)}${await avisoPonte()}`;
-    await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "blocked" }, () => send(cfg.botToken, cfg.chatId, corpo, keyboard));
+    await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "blocked" }, () => send(transport, corpo, keyboard));
     return;
   }
 
@@ -207,8 +178,21 @@ const main = async () => {
 
     const body = lastAssistantText(input.transcript_path) || "(turno terminou sem texto)";
     const secs = Number.isFinite(elapsed) ? ` · ${Math.round(elapsed)}s` : "";
-    const corpo = `✅ ${tag}${secs}${NL}${NL}${body}${surfaceMark(label, body, input.cwd, input.session_id)}${await avisoPonte()}`;
-    await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "completed" }, () => send(cfg.botToken, cfg.chatId, corpo));
+    surfaceMark(label, body, input.cwd, input.session_id);
+    const parts = finalAnswerParts(body, short);
+    const offline = await avisoPonte();
+    const activity = { surface: process.env.WMUX_SURFACE_ID, sessionId: input.session_id, kind: "completed", answerHash: finalAnswerHash(body), answerNext: 0, answerParts: parts.length };
+    await withActivityNotice(activity, async () => {
+      for (let i = 0; i < parts.length; i++) {
+        try {
+          const text = `${i === 0 ? `✅ ${tag}${secs}${NL}${NL}` : ""}${parts[i]}${i === parts.length - 1 ? offline : ""}`;
+          const result = await transport.sendMessage(text);
+          activity.answerNext = i + 1;
+          recordActivity({ ...activity, kind: "completed_pending" });
+          log(`telegram http ${result.status}`);
+        } catch (error) { activity.answerUncertain = error.deliveryUnknown === true; throw error; }
+      }
+    });
   }
 };
 

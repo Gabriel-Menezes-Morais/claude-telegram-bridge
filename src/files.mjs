@@ -92,43 +92,119 @@ async function destination(directory, name) {
   throw new Error("Nao foi possivel escolher um nome livre para o arquivo.");
 }
 
+const TRANSIENT_READ = new Set(['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+function transientRead(error) {
+  for (let cause = error, depth = 0; cause && depth < 6; cause = cause.cause, depth++) {
+    if (cause.retryRead || TRANSIENT_READ.has(cause.code)) return true;
+  }
+  return false;
+}
+function readRejection(response, data) {
+  const status = response.status;
+  const error = new Error(`Download do Telegram falhou (HTTP ${status}): ${data?.description || 'leitura recusada'}`);
+  const code = Number(data?.error_code || status);
+  error.retryRead = code === 429 || code >= 500 && code <= 599;
+  const header = response.headers?.get('retry-after');
+  const seconds = Number(data?.parameters?.retry_after ?? header);
+  error.retryAfter = Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Math.max(0, Date.parse(header) - Date.now()) || 0;
+  return error;
+}
+
+// getFile is a read operation despite its POST method. Retrying these reads is
+// safe; uploads and outgoing messages deliberately keep their no-retry policy.
+async function retryRead(operation, { totalMs, attemptMs = totalMs, cleanup = async () => {} }) {
+  const deadline = Date.now() + totalMs;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const controller = new AbortController();
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = Object.assign(new Error('Prazo de leitura do arquivo no Telegram esgotado.'), { retryRead: true });
+          reject(error); controller.abort(error);
+        }, Math.max(1, Math.min(attemptMs, deadline - Date.now())));
+      });
+      return await Promise.race([operation(controller.signal), timeout]);
+    } catch (error) {
+      controller.abort();
+      await cleanup();
+      const delay = Math.max(250 * attempt, Number(error.retryAfter) || 0);
+      if (!transientRead(error) || attempt === 3 || deadline - Date.now() <= delay) throw error;
+      clearTimeout(timer);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    } finally { clearTimeout(timer); }
+  }
+}
+
 export async function downloadFile(cfg, fileId, { directory, fileName = "", fileSize, fetchImpl = fetch } = {}) {
   let output, input, response;
+  const cleanup = async () => {
+    if (input) input.destroy();
+    else if (response?.body) { try { await response.body.cancel(); } catch {} }
+    if (output) { try { await output.handle.close(); } catch {} try { await unlink(output.path); } catch {} }
+    output = input = response = undefined;
+  };
   try {
     if (!directory) throw new Error("Pasta de destino nao informada.");
     if (!fileId) throw new Error("Id de arquivo nao informado.");
     const limit = localApi(cfg) ? Infinity : PUBLIC_DOWNLOAD;
     const checkSize = (size) => { if (Number(size) > limit) throw new Error("Arquivo excede o limite de download de 20 MB da Bot API publica. Para arquivos maiores, configure o servidor local da Bot API."); };
     checkSize(fileSize);
-    const info = await telegramResult(await fetchImpl(telegramUrl(cfg, "getFile"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ file_id: fileId }), signal: AbortSignal.timeout(30_000) }));
+    const info = await retryRead(async signal => {
+      const metadata = await fetchImpl(telegramUrl(cfg, "getFile"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ file_id: fileId }), signal });
+      let data;
+      try { data = await metadata.json(); }
+      catch (error) {
+        if (!metadata.ok) throw readRejection(metadata);
+        if (transientRead(error)) throw error;
+        throw new Error(`Telegram retornou resposta invalida (HTTP ${metadata.status}).`);
+      }
+      if (!metadata.ok || !data?.ok) throw readRejection(metadata, data);
+      return data.result;
+    }, { totalMs: 30_000, attemptMs: 10_000 });
     if (!info?.file_path) throw new Error("Telegram nao retornou o caminho do arquivo.");
     checkSize(info.file_size);
-    if (localApi(cfg) && (isAbsolute(info.file_path) || win32.isAbsolute(info.file_path))) {
+    const localPath = localApi(cfg) && (isAbsolute(info.file_path) || win32.isAbsolute(info.file_path));
+    if (localPath) {
       const local = await stat(info.file_path);
       if (!local.isFile()) throw new Error("O caminho retornado pelo servidor local nao e um arquivo acessivel.");
-      input = createReadStream(info.file_path);
     } else {
       // file_path comes from Telegram, but must remain a relative API file path.
       if (info.file_path.split(/[\\/]/).includes("..") || /^[a-z]+:/i.test(info.file_path)) throw new Error("Telegram retornou um caminho de download invalido.");
-      const remotePath = info.file_path.split("/").map(encodeURIComponent).join("/");
-      response = await fetchImpl(`${apiBase(cfg)}/file/bot${cfg.botToken}/${remotePath}`, { signal: AbortSignal.timeout(600_000) });
-      if (!response.ok) throw new Error(`Download do Telegram falhou (HTTP ${response.status}).`);
-      checkSize(response.headers.get("content-length"));
-      if (!response.body) throw new Error("Telegram retornou um arquivo sem corpo.");
-      input = Readable.fromWeb(response.body);
     }
-    output = await destination(directory, sanitizeFileName(fileName || info.file_path));
-    let received = 0;
-    const meter = new Transform({ transform(chunk, encoding, callback) {
-      received += chunk.length;
-      try { checkSize(received); callback(null, chunk); } catch (error) { callback(error); }
-    }});
-    await pipeline(input, meter, output.handle.createWriteStream());
-    return output.path;
+    return await retryRead(async signal => {
+      if (localPath) input = createReadStream(info.file_path);
+      else {
+        const remotePath = info.file_path.split("/").map(encodeURIComponent).join("/");
+        const downloaded = await fetchImpl(`${apiBase(cfg)}/file/bot${cfg.botToken}/${remotePath}`, { signal });
+        if (signal.aborted) { try { await downloaded.body?.cancel(); } catch {} signal.throwIfAborted(); }
+        response = downloaded;
+        if (!response.ok) {
+          let data; try { data = await response.json(); } catch {}
+          throw readRejection(response, data);
+        }
+        checkSize(response.headers.get("content-length"));
+        if (!response.body) throw new Error("Telegram retornou um arquivo sem corpo.");
+        input = Readable.fromWeb(response.body);
+      }
+      signal.throwIfAborted();
+      const target = await destination(directory, sanitizeFileName(fileName || info.file_path));
+      if (signal.aborted) {
+        try { await target.handle.close(); } catch {}
+        try { await unlink(target.path); } catch {}
+        signal.throwIfAborted();
+      }
+      output = target;
+      let received = 0;
+      const meter = new Transform({ transform(chunk, encoding, callback) {
+        received += chunk.length;
+        try { checkSize(received); callback(null, chunk); } catch (error) { callback(error); }
+      }});
+      await pipeline(input, meter, output.handle.createWriteStream(), { signal });
+      return output.path;
+    }, { totalMs: 600_000, cleanup });
   } catch (error) {
-    if (input) input.destroy();
-    else if (response?.body) { try { await response.body.cancel(); } catch {} }
-    if (output) { try { await output.handle.close(); } catch {} try { await unlink(output.path); } catch {} }
+    await cleanup();
     throw safeFileError(cfg, error);
   }
 }

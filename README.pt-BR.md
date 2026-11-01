@@ -6,6 +6,12 @@ Painel com botões, seleção persistente de agente, arquivos nos dois sentidos,
 
 Abra `/menu` para usar **Agentes**, **Conversas**, **Arquivos**, **Andamento**, **Interromper** e **Trocar agente**. Depois de escolher um agente, envie texto, áudio e anexos sem digitar IDs. Os cartões distinguem recebimento pelo bot, envio ao terminal e processamento observado pelo agente.
 
+O andamento e os arquivos salvos continuam acessíveis quando o terminal fecha ou o wmux demora a responder. Em **Andamento → Última resposta**, você pode pedir novamente a resposta final da conversa. Se a notificação falhar, o monitor também recupera respostas de turnos concluídos no histórico local; partes já confirmadas não são enviadas novamente. Confirmações incertas de rede são sinalizadas para consulta manual.
+
+No Codex, a ponte verifica se o mesmo rascunho permaneceu na caixa após Enter antes de reaplicar apenas a tecla. Abrir e retomar conversas aguarda a interface ficar pronta, sem bloquear o recebimento de outras mensagens pelo bot.
+
+A transcrição pode usar Whisper local com `localTranscription: {"python": "caminho/do/python.exe", "model": "pasta/do/modelo"}`. A instalação está no [README principal](README.md#startup-and-recovery). O áudio é transcrito sem bloquear os outros comandos; a seleção de destino é preservada durante a transcrição. Telas reconhecidas de limite da conta do Claude aparecem como bloqueio com o motivo informado pelo terminal.
+
 Controle seus terminais do **Claude Code**, **Codex** e **OpenCode** pelo Telegram — veja o que cada agente está
 fazendo, responda, e abra agentes novos, sem ficar na frente do notebook.
 
@@ -116,7 +122,7 @@ botões só na última parte. Nada se perde.
    cp src/notify.mjs  ~/.claude/hooks/telegram-notify.mjs
    cp src/bridge.mjs  ~/.claude/hooks/telegram-bridge.mjs
    cp src/setup.mjs   ~/.claude/hooks/telegram-setup.mjs
-   cp src/files.mjs src/sessions.mjs src/catalog.mjs src/tracking.mjs src/panel.mjs src/telegram-send.mjs src/codex-notify.mjs ~/.claude/hooks/
+   cp src/files.mjs src/sessions.mjs src/catalog.mjs src/tracking.mjs src/notifier-transport.mjs src/panel.mjs src/telegram-send.mjs src/codex-notify.mjs ~/.claude/hooks/
    ```
 
 2. Crie o bot no `@BotFather`, mande qualquer mensagem para ele, e rode:

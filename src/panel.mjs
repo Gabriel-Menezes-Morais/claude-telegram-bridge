@@ -2,13 +2,14 @@ import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, realpat
 import { join, basename, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { listProjectFiles, recordSentFile } from './catalog.mjs';
+import { finalAnswerParts } from './tracking.mjs';
 
 const PHASE = {received:'Recebido pelo bot',sent:'Enviado; aguardando sinal do agente',processing:'Agente processando',blocked:'Aguardando sua intervenção',completed:'Concluído',failed:'Falha de envio',closed:'Terminal fechado',replaced:'Conversa do terminal alterada',idle:'Ocioso',unknown:'Sem sinal de atividade'};
 const token = () => randomUUID().replaceAll('-', '').slice(0, 12);
 const plain = value => String(value || '').replace(/\s+/g, ' ').trim();
 const pathKey = value => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value);
 
-export function createPanel({ home, api, getChatId, getActive, refreshLive, getProjects, showSessions, stopAgent, sendFile, getTracker, getStates = () => [], now = Date.now }) {
+export function createPanel({ home, api, getChatId, getActive, refreshLive, getProjects, showSessions, stopAgent, sendFile, getTracker, getStates = () => [], getOffline = () => false, now = Date.now }) {
   const statePath = join(home, '.claude/telegram-panel.json');
   const projects = new Map(), fileMenus = new Map(), uploading = new Set();
   let selected = null;
@@ -22,10 +23,35 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
     if (!value) throw new Error('Esse agente não está mais ativo. Abra Agentes para escolher outro.');
     return {key, ...value};
   };
+  const records = value => Array.isArray(value) ? value : value ? [value] : [];
+  const sameConversation = (left,right) => left && right && left.surface===right.surface && left.agent===right.agent && (left.sessionId||'')===(right.sessionId||'');
+  const readSnapshot = async () => {
+    const previous={...getActive()};
+    try {await refreshLive();return {active:getActive(),offline:Boolean(getOffline())};}
+    catch {return {active:previous,offline:true};}
+  };
+  const receiptTarget = (key,binding) => {
+    const tracker=getTracker();
+    const receipt=records(tracker?.status(key)).find(record=>record.id===binding);
+    const watch=tracker?.watchStatus?.(key);
+    const saved=receipt || (watch?.actionId===binding ? watch : null);
+    const expected=tracker?.actionTarget?.(key,binding) || saved;
+    if(!expected)throw new Error('Esse botão expirou. Abra Andamento ou Arquivos novamente.');
+    const current=getActive()[key];
+    return {key,...(sameConversation(expected,current)?current:{}),...saved,...expected,actionId:binding};
+  };
+  const saveSelection = value => {
+    mkdirSync(join(home,'.claude'),{recursive:true});
+    const temporary = `${statePath}.${process.pid}.tmp`;
+    writeFileSync(temporary,JSON.stringify({chatId:getChatId(),selected:value,updatedAt:now()},null,2));
+    renameSync(temporary,statePath);
+    selected=value;
+  };
   const selectedTarget = () => {
     if (!selected) return null;
     const current = getActive()[selected.key];
-    if (!current || current.surface !== selected.surface || current.agent !== selected.agent || selected.sessionId && current.sessionId && selected.sessionId !== current.sessionId) {
+    if(current && current.surface===selected.surface && current.agent===selected.agent && !selected.sessionId && current.sessionId)saveSelection({...selected,sessionId:current.sessionId});
+    if (!sameConversation(current,selected)) {
       return {staleSelection:true, missing:selected.label, ...selected};
     }
     return {key:selected.key, ...current};
@@ -33,7 +59,7 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
   const destination = () => {
     const target = selectedTarget();
     if (!target) return 'Destino: escolha um agente em Agentes.';
-    if (target.staleSelection) return `Destino anterior fechado: ${plain(target.alias || target.label)}. Toque em Trocar agente.`;
+    if (target.staleSelection) return `${getOffline()?'Destino temporariamente não confirmado':'Destino anterior fechado'}: ${plain(target.alias || target.label)}. Toque em Trocar agente.`;
     return `Destino: ${plain(target.alias || target.label)} · ${target.agent} [s:${target.key}]`;
   };
   const keyboard = () => ({is_persistent:true,resize_keyboard:true,one_time_keyboard:false,
@@ -47,54 +73,76 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
     await showAgents(); return null;
   };
   const showHome = async () => {
-    let offline = false;
-    try { await refreshLive(); } catch { offline = true; }
+    const {offline}=await readSnapshot();
     await send(`Controle dos agentes\n\n${destination()}\n\n${offline ? 'wmux indisponível no momento. Conversas e arquivos salvos continuam acessíveis.' : 'Use os botões abaixo. Após escolher um agente, texto, áudio e anexos vão para ele; responder a outra notificação mantém o destino daquela resposta.'}`);
   };
   const showAgents = async () => {
     await refreshLive();
+    const offline=getOffline();
     const entries = Object.entries(getActive()).sort((a,b)=>(b[1].at||0)-(a[1].at||0));
     const buttons = entries.slice(0,40).map(([key,value])=>[{text:`${selected?.key===key?'✓ ':''}${plain(value.alias || value.label).slice(0,35)} · ${value.agent} · ${key.slice(0,4)}`.slice(0,64),callback_data:`ui:select:${key}`}]);
     buttons.push([{text:'Retomar conversa salva',callback_data:'ui:sessions'},{text:'Painel',callback_data:'ui:home'}]);
     const descriptions=entries.slice(0,16).map(([key,value])=>`${plain(value.alias || value.label)} · ${value.agent} [s:${key}]${value.lastMsg ? `\n${plain(value.lastMsg).slice(0,100)}` : ''}`).join('\n\n');
-    await send(`${destination()}\n\n${entries.length ? `Escolha o agente que receberá suas próximas mensagens:\n\n${descriptions}` : 'Nenhum agente ativo. Você pode retomar uma conversa salva.'}`, buttons);
+    const availability=offline?'wmux com informações parciais. Mostrando apenas agentes confirmados pelo processo; outros terminais podem continuar abertos.\n\n':'';
+    await send(`${destination()}\n\n${availability}${entries.length ? `Escolha o agente que receberá suas próximas mensagens:\n\n${descriptions}` : offline?'Nenhum agente pôde ser confirmado agora. Você pode retomar uma conversa salva.':'Nenhum agente ativo. Você pode retomar uma conversa salva.'}`, buttons);
   };
   const selectAgent = async key => {
     await refreshLive();
     const target = liveTarget(key);
-    selected = {key,surface:target.surface,sessionId:target.sessionId,agent:target.agent,label:target.label,alias:target.alias,cwd:target.cwd};
-    mkdirSync(join(home,'.claude'),{recursive:true});
-    const temporary = `${statePath}.${process.pid}.tmp`;
-    writeFileSync(temporary,JSON.stringify({chatId:getChatId(),selected,updatedAt:now()},null,2));
-    renameSync(temporary,statePath);
+    saveSelection({key,surface:target.surface,sessionId:target.sessionId,agent:target.agent,label:target.label,alias:target.alias,cwd:target.cwd});
     await send(`${destination()}\n\nPode enviar texto, áudio ou anexos sem digitar o ID. Use Trocar agente quando quiser mudar o destino.`);
   };
-  const showStatus = async key => {
-    await refreshLive();
-    const targets = key ? [liveTarget(key)] : Object.entries(getActive()).map(([key,value])=>({key,...value}));
-    const lines = [destination(),''];
-    for (const target of targets) {
-      const value = getTracker()?.status(target.surface);
-      const records = Array.isArray(value) ? value : value ? [value] : [];
-      const sameConversation=record=>record && record.agent===target.agent && !(record.sessionId && target.sessionId && record.sessionId!==target.sessionId);
-      const receipt=records.find(record=>sameConversation(record) && !['replaced','closed'].includes(record.phase));
-      const observed=getTracker()?.watchStatus?.(target.surface);
-      const watch=sameConversation(observed)?observed:null;
+  const showStatus = async (key,bound=null) => {
+    const {active,offline}=await readSnapshot(),tracker=getTracker();
+    const saved=records(tracker?.status()),watches=records(tracker?.watchStatus?.());
+    let targets;
+    if(bound)targets=[{...bound,saved:true}];
+    else if(key) {
+      const current=active[key],previous=saved.find(record=>record.key===key)||tracker?.watchStatus?.(key);
+      targets=current?[{key,...current}]:previous?[{key,...previous,saved:true}]:[];
+    } else {
+      targets=Object.entries(active).map(([key,value])=>({key,...value}));
+      if(offline || !targets.length)for(const previous of [...saved,...watches]) {
+        if(!targets.some(target=>sameConversation(target,previous)))targets.push({...previous,saved:true});
+      }
+    }
+    const lines = [destination(),''],answerButtons=[];
+    if(offline)lines.push('wmux indisponível ou com informações parciais. Exibindo os últimos sinais salvos quando a atividade atual não pôde ser confirmada.','');
+    for (const target of targets.slice(0,12)) {
+      const receipt=records(tracker?.status(target.surface)).find(record=>sameConversation(record,target) && !['replaced','closed'].includes(record.phase));
+      const observed=tracker?.watchStatus?.(target.surface);
+      const watch=sameConversation(observed,target)?observed:null;
       const newerManual=receipt && ['completed','failed'].includes(receipt.phase) && watch && ['processing','blocked','completed'].includes(watch.phase) && watch.lastActivityAt>Math.max(receipt.updatedAt||0,receipt.lastActivityAt||0);
-      const record = newerManual?watch:receipt || watch;
-      const native = getStates().find(s=>s.surfaceId===target.surface);
-      lines.push(`${plain(target.alias || target.label)} · ${target.agent} [s:${target.key}]`);
-      lines.push(record ? PHASE[record.phase] || record.phase : native?.state === 'working' ? 'Agente trabalhando; nenhuma mensagem acompanhada neste painel.' : 'Nenhuma mensagem acompanhada neste painel.');
+      const record = bound?target:newerManual?watch:target.saved?target:receipt || watch;
+      const native = !offline && getStates().find(s=>s.surfaceId===target.surface);
+      lines.push(`${plain(target.alias || target.label || target.key)} · ${target.agent} [s:${target.key}]`);
+      if(target.saved && (!active[target.key] || !sameConversation(target,active[target.key])))lines.push(active[target.key]?'Registro salvo de uma conversa anterior; o terminal está em outra conversa.':'Registro salvo; agente não identificado como ativo.');
+      lines.push(native?.state==='blocked' && !bound ? PHASE.blocked : record ? PHASE[record.phase] || record.phase : native?.state === 'working' ? 'Agente trabalhando; nenhuma mensagem acompanhada neste painel.' : 'Nenhuma mensagem acompanhada neste painel.');
+      if(record?.answerUncertain || watch?.answerUncertain)lines.push('Entrega da última resposta não confirmada. Use Última resposta para solicitá-la novamente.');
       if (record?.lastActivityAt) lines.push(`Último sinal: ${new Date(record.lastActivityAt).toLocaleString('pt-BR')}`);
-      if (record?.lastProgress || record?.reason) lines.push(plain(record.lastProgress || record.reason).slice(0,180));
+      const reason=record?.reason || watch?.reason || native?.reason || record?.lastProgress;
+      if(reason)lines.push(plain(reason).slice(0,300));
+      const answerBinding=record?.id || record?.actionId || watch?.actionId;
+      if(answerBinding)answerButtons.push([{text:`Última resposta${key?'':` · ${plain(target.alias || target.label || target.key).slice(0,28)}`}`,callback_data:`tr:answer:${target.key}:${answerBinding}`}]);
       lines.push('');
     }
-    if (!targets.length) lines.push('Nenhum agente ativo.');
-    await send(lines.join('\n'),[[{text:'Atualizar',callback_data:key?`tr:status:${key}`:'ui:status'},{text:'Arquivos',callback_data:key?`tr:files:${key}`:'ui:files'}],[{text:'Painel',callback_data:'ui:home'}]]);
+    if (!targets.length) lines.push('Nenhum agente ativo ou andamento salvo.');
+    if(targets.length>12)lines.push(`Mais ${targets.length-12} registros salvos. Use o botão da notificação para consultar uma conversa específica.`);
+    const binding=bound?.id || bound?.actionId,suffix=key?`${key}${binding?`:${binding}`:''}`:'';
+    await send(lines.join('\n'),[[{text:'Atualizar',callback_data:key?`tr:status:${suffix}`:'ui:status'},{text:'Arquivos',callback_data:key?`tr:files:${suffix}`:'ui:files'}],...answerButtons,[{text:'Painel',callback_data:'ui:home'}]]);
+  };
+  const showAnswer = async (key,binding) => {
+    const target=receiptTarget(key,binding),answer=await getTracker()?.readFinalAnswer?.(key,binding);
+    if(!answer?.body?.trim()) {await send('Nenhuma resposta final salva foi encontrada para essa conversa.');return;}
+    if(!sameConversation(target,answer))throw new Error('A resposta pertence a outra conversa. Abra o andamento da conversa desejada.');
+    for(const part of finalAnswerParts(answer.body,answer.key)) {
+      const result=await send(part);
+      if(!result?.ok)throw new Error('O Telegram não confirmou o envio da resposta. Use Última resposta para tentar novamente.');
+    }
   };
   const interrupt = async (key,expected) => {
     await refreshLive(); const target = liveTarget(key);
-    if(expected && (expected.staleSelection || expected.surface!==target.surface || expected.agent!==target.agent || expected.sessionId && target.sessionId && expected.sessionId!==target.sessionId))throw new Error('O destino mudou. Escolha o agente novamente antes de interromper.');
+    if(expected && (expected.staleSelection || !sameConversation(expected,target)))throw new Error('O destino mudou. Escolha o agente novamente antes de interromper.');
     await stopAgent(key,target);
     await send(`Interrupção enviada a ${plain(target.alias || target.label)} [s:${key}]. O terminal continua aberto.`,[[{text:'Andamento',callback_data:`tr:status:${key}`},{text:'Painel',callback_data:'ui:home'}]]);
   };
@@ -163,9 +211,10 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
     const id=token();remember(fileMenus,id,{cwd,label:basename(cwd),files,target});
     await sendFilePage(id);
   };
-  const showFiles = async key => {
-    const target=key?liveTarget(key):selectedTarget();
-    if(target&&!target.staleSelection&&target.cwd) {
+  const showFiles = async (key,bound=null) => {
+    const {active}=await readSnapshot();
+    const target=bound || (key?active[key] && {key,...active[key]} || records(getTracker()?.status(key))[0] || getTracker()?.watchStatus?.(key):selectedTarget());
+    if(target?.cwd) {
       try {await openFiles(target.cwd,target);return;}
       catch(error) {if(pathKey(target.cwd)!==pathKey(home))throw error;}
     }
@@ -184,7 +233,7 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
       if(menu.target) {
         try {
           await refreshLive();const current=getActive()[menu.target.key];
-          if(current && current.surface===menu.target.surface && current.agent===menu.target.agent && !(current.sessionId && menu.target.sessionId && current.sessionId!==menu.target.sessionId))surface=current.surface;
+          if(sameConversation(current,menu.target))surface=current.surface;
         } catch {}
       }
       await sendFile(file.path,{surface,caption:`${menu.label} · ${file.name}`});
@@ -200,24 +249,25 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
     else if(data==='ui:agents')await showAgents();
     else if(data==='ui:sessions')await showSessions();
     else if(data==='ui:projects')await showProjects('');
-    else if(data==='ui:files') {await refreshLive();await showFiles();}
+    else if(data==='ui:files')await showFiles();
     else if(data==='ui:status')await showStatus();
     else if(data==='ui:stop') {await refreshLive();const key=await selectedKeyOrPicker();if(key)await interrupt(key,selectedTarget());}
     else if(/^ui:select:[a-f0-9]{8}$/.test(data))await selectAgent(data.split(':')[2]);
+    else if(/^tr:answer:[a-f0-9]{8}:[a-f0-9]{12}$/.test(data)) {const [, ,key,binding]=data.split(':');await showAnswer(key,binding);}
     else if(/^tr:(status|stop|files):[a-f0-9]{8}(?::[a-f0-9]{12})?$/.test(data)) {
       const [,action,key,binding]=data.split(':');
       let expected;
-      if(binding) {
+      if(binding && action==='stop') {
         await refreshLive();
         expected=getTracker()?.actionTarget?.(key,binding);const current=liveTarget(key);
-        if(!expected || ['closed','replaced'].includes(expected.phase) || expected.surface!==current.surface || expected.agent!==current.agent || expected.sessionId && current.sessionId && expected.sessionId!==current.sessionId)throw new Error('Esse botão pertence a uma conversa anterior. Abra Agentes para escolher o destino atual.');
+        if(!expected || ['closed','replaced'].includes(expected.phase) || !sameConversation(expected,current))throw new Error('Esse botão pertence a uma conversa anterior. Abra Agentes para escolher o destino atual.');
       } else if(action==='stop') {
         expected=selectedTarget();
         if(!expected || expected.staleSelection || expected.key!==key)throw new Error('Escolha esse agente em Agentes antes de usar um botão antigo de interrupção.');
       }
-      if(action==='status')await showStatus(key);
+      if(action==='status')await showStatus(key,binding?receiptTarget(key,binding):null);
       else if(action==='stop')await interrupt(key,expected);
-      else {await refreshLive();await showFiles(key);}
+      else await showFiles(key,binding?receiptTarget(key,binding):null);
     } else if(/^pr:[a-f0-9]{12}$/.test(data)) {const {project}=checkedMenu(projects,data.slice(3));await openFiles(project.cwd);}
     else if(/^pp:[a-f0-9]{12}$/.test(data)) {const {list,page}=checkedMenu(projects,data.slice(3));await showProjectPage(list,page);}
     else if(/^fp:[a-f0-9]{12}:\d+$/.test(data)) {const [,id,page]=data.split(':');await sendFilePage(id,Number(page));}
@@ -232,7 +282,7 @@ export function createPanel({ home, api, getChatId, getActive, refreshLive, getP
     if(['/menu','/painel','/start','painel'].includes(lower))await showHome();
     else if(['agentes','trocar agente','/agentes','/trocar'].includes(lower))await showAgents();
     else if(['conversas','/conversas'].includes(lower))await showSessions();
-    else if(['arquivos','/arquivos'].includes(lower)) {await refreshLive().catch(()=>{});await showFiles();}
+    else if(['arquivos','/arquivos'].includes(lower))await showFiles();
     else if(lower.startsWith('/arquivos '))await showProjects(text.slice(10).trim());
     else if(['andamento','/andamento'].includes(lower))await showStatus();
     else if(['interromper','/interromper'].includes(lower)) {await refreshLive();const key=await selectedKeyOrPicker();if(key)await interrupt(key,selectedTarget());}

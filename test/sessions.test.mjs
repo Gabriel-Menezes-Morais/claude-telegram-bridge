@@ -43,6 +43,12 @@ test('discovers both providers, meaningful titles and newest-first metadata', ()
   assert.equal(typeof sessions[0].updatedAt, 'number');
 }));
 
+test('Telegram channel helper is excluded from conversation titles',()=>fixture((home,put)=>{
+  const rows=codex().map(row=>row.payload?.type==='user_message'?{...row,payload:{...row.payload,message:'Prepare o relatorio\n\n[Canal Telegram s:aabbccdd tg:112233445566. Se precisar enviar um arquivo, execute: node caminho]'}}:row);
+  put(`.codex/sessions/rollout-${B}.jsonl`,rows);
+  assert.equal(discoverSessions({home})[0].title,'Prepare o relatorio');
+}));
+
 test('ignores malformed files, Claude sidechains and Codex subagents and archived records', () => fixture((home, put) => {
   put(`.claude/projects/project/${A}.jsonl`, claude());
   put(`.claude/projects/project/subagents/${B}.jsonl`, claude(B));

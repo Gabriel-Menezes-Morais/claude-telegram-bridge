@@ -46,7 +46,11 @@ Messages are submitted while the agent is working. The bridge does not hold them
 
 If text was pasted but submission was not confirmed, `/enviar s:<id>` submits the existing draft. The bridge does not automatically paste it again. Answer pending permission prompts before sending a new instruction.
 
+For Codex, the bridge checks whether the exact pasted receipt is still in the input box after Enter and, if so, presses Enter again without pasting twice. New and resumed agents must show a ready terminal before receiving instructions; opening them runs independently so the bot can keep handling other messages.
+
 The monitor checks local signals every 15 seconds, aggregates completed-tool progress with at least two minutes between updates, and alerts after ten minutes without observed activity during work. Silence can also mean a long operation. Offline wmux, closed terminals and replaced conversations are handled separately. Existing hook notices for permission requests and completed turns are not repeated.
+
+If a final-answer hook fails, the monitor can recover the complete answer from a genuinely completed Claude or Codex turn in the local transcript. Confirmed message parts are tracked across restarts. Saved status and project files remain available when a pane closes or wmux times out. **Última resposta** retrieves the saved final answer on request, including after an uncertain network acknowledgement; an uncertain POST is not automatically repeated.
 
 ## Files in both directions
 
@@ -126,7 +130,7 @@ Run these PowerShell commands from the repository:
 $bridgeHooks = Join-Path $HOME ".claude/hooks"
 New-Item -ItemType Directory -Path $bridgeHooks -Force | Out-Null
 
-foreach ($name in @("files.mjs", "sessions.mjs", "catalog.mjs", "tracking.mjs", "panel.mjs", "telegram-send.mjs", "codex-notify.mjs")) {
+foreach ($name in @("files.mjs", "sessions.mjs", "catalog.mjs", "tracking.mjs", "notifier-transport.mjs", "panel.mjs", "telegram-send.mjs", "codex-notify.mjs")) {
     Copy-Item -LiteralPath (Join-Path "src" $name) -Destination (Join-Path $bridgeHooks $name) -Force
 }
 Copy-Item src/bridge.mjs (Join-Path $bridgeHooks "telegram-bridge.mjs") -Force
@@ -229,6 +233,27 @@ The listener on `127.0.0.1:49787` prevents two local daemon instances. The heart
 
 When updating an installation, back up the installed files, copy supporting modules before their importing scripts, and restart the bridge.
 
+On Windows, wmux's renderer can throttle while another window is in front, causing workspace and screen RPC timeouts. Run `powershell -File scripts/configure-wmux-background.ps1` to add background execution flags to the existing wmux shortcuts, with backups. The flags apply on the next shortcut launch; avoid restarting wmux while agents are working. During an outage the bridge can use matching main-process agent metadata, and saved status, files and final-answer recovery remain available.
+
+For local voice transcription, create a Python environment, install `faster-whisper==1.2.1` and `av==16.1.0`, and copy `src/transcribe-local.py` into the hooks directory. Configure `localTranscription` with the Python executable and a complete local Whisper model directory:
+
+```powershell
+py -3.12 -m venv "$HOME/.claude/telegram-stt/.venv"
+& "$HOME/.claude/telegram-stt/.venv/Scripts/python.exe" -m pip install -r install/transcription-requirements.txt
+Copy-Item src/transcribe-local.py "$HOME/.claude/hooks/transcribe-local.py"
+```
+
+```json
+"localTranscription": {
+  "python": "C:/path/to/venv/Scripts/python.exe",
+  "model": "C:/path/to/faster-whisper-small"
+}
+```
+
+This uses the local CPU and requires no transcription API key. The helper never downloads a missing model. If local transcription is absent, the existing OpenAI transcription settings are used.
+
+Audio transcription runs independently of incoming updates, so buttons and other messages remain usable. Its destination remains bound to the selection made when the audio arrived, unless its transcript explicitly names another agent.
+
 ## Configuration
 
 | Key | Meaning |
@@ -237,9 +262,9 @@ When updating an installation, back up the installed files, copy supporting modu
 | `requireTarget` | Refuse messages without an explicit, recognized or selected destination |
 | `minTurnSeconds` | Claude notification threshold, default 15 seconds; Telegram-origin turns answer even when shorter |
 | `openaiKey`, `transcribeModel`, `transcribeLang` | Optional voice transcription |
+| `localTranscription` | Optional `{python, model}` for an installed local Whisper model; takes precedence over OpenAI |
 | `wmuxCli` | Path to `wmux.js`, with environment/default fallbacks |
 | `projectRoots` | Folders searched by `/pastas` and spawn commands |
-| `bootSeconds` | Codex/OpenCode task-submission startup wait, default 15 seconds |
 | `spawnFlags` | Per-agent flags; absent flags keep each CLI's normal approval behavior |
 | `telegramApiBase` | Optional root URL of a local Bot API server |
 
@@ -267,7 +292,8 @@ Logs and terminal metadata can contain snippets of prompts or responses. The act
 Operational limits:
 
 - Successful wmux writes confirm terminal delivery. Agent processing needs a separate signal.
-- Starting Codex/OpenCode still uses a fixed boot delay. Screen reading is also used to recognize active manual terminals.
+- Agent startup waits for a ready terminal and reports early exits. Screen reading is also used to recognize active manual terminals; during an outage only agents confirmed by the main process are available for delivery.
+- Provider account limits can prevent an answer. Recognized Claude limit screens appear as blocked with the reset message from the terminal.
 - The project scan has depth and entry limits. Use the send CLI or `/arquivo` for a specific artifact outside them.
 - Uploads with lost acknowledgements are not retried automatically, to avoid duplicate attachments.
 - `/matar` needs a managed agent ID; the interruption controls send Esc to an existing terminal.

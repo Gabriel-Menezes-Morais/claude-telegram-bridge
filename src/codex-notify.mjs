@@ -7,7 +7,8 @@
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { connect } from "node:net";
-import { withActivityNotice } from "./tracking.mjs";
+import { recordActivity, withActivityNotice, finalAnswerHash, finalAnswerParts } from "./tracking.mjs";
+import { createNotificationTransport } from "./notifier-transport.mjs";
 
 const HOME = homedir().split(String.fromCharCode(92)).join("/");
 const CONFIG = process.env.CLAUDE_TG_CONFIG || `${HOME}/.claude/telegram.json`;
@@ -67,38 +68,6 @@ const avisoPonte = async () => {
   return `${NL}${NL}[!] Ponte offline${desde}: sua resposta NAO vai chegar. Rode: node "${HOME}/.claude/hooks/telegram-bridge.mjs"`;
 };
 
-const fetchRetry = async (url, opts, tries = 4) => {
-  let last;
-  for (let i = 0; i < tries; i++) {
-    const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), 8000);
-    try { return await fetch(url, { ...opts, signal: ac.signal }); }
-    catch (e) { last = e; log(`rede falhou (${i + 1}/${tries}): ${e.cause?.code || e.name}`); }
-    finally { clearTimeout(t); }
-    await new Promise((r) => setTimeout(r, 700 * (i + 1)));
-  }
-  throw last;
-};
-
-// O Telegram aceita 4096 caracteres por mensagem: quebramos em partes em vez de
-// cortar, preferindo linha em branco e depois quebra de linha.
-const partir = (texto, limite = 3900) => {
-  if (texto.length <= limite) return [texto];
-  const partes = [];
-  let resto = texto;
-  while (resto.length > limite) {
-    const janela = resto.slice(0, limite);
-    let corte = janela.lastIndexOf(NL + NL);
-    if (corte < limite * 0.5) corte = janela.lastIndexOf(NL);
-    if (corte < limite * 0.5) corte = limite;
-    partes.push(resto.slice(0, corte));
-    resto = resto.slice(corte);
-    while (resto.startsWith(NL)) resto = resto.slice(1);
-  }
-  if (resto.trim()) partes.push(resto);
-  return partes;
-};
-
 const main = async () => {
   let input = process.argv[2] || "{}";
   if (input === "--stdin") {
@@ -115,33 +84,29 @@ const main = async () => {
   if (!existsSync(CONFIG)) { log("sem config"); return; }
   const cfg = JSON.parse(readFileSync(CONFIG, "utf8"));
   if (!cfg.botToken || !cfg.chatId) { log("config incompleto"); return; }
+  const transport = createNotificationTransport({ cfg, log });
 
   const cwd = payload.cwd || process.cwd();
   const label = nomeDaPasta(cwd) || "codex";
   const body = (payload.last_assistant_message || payload["last-assistant-message"] || "(turno terminou sem texto)").trim();
   const asked = (payload["input-messages"] || []).join(" ").slice(0, 80);
 
-  const cabeca = `🤖 codex · ${label}${asked ? `${NL}↳ ${asked}` : ""}`;
-  const texto = `${cabeca}${NL}${NL}${body}${surfaceMark(label, cwd, body, sessionId)}${await avisoPonte()}`;
-
-  const partes = partir(texto);
-  await withActivityNotice({ surface: process.env.WMUX_SURFACE_ID, sessionId, kind: "completed" }, async () => {
-  for (let i = 0; i < partes.length; i++) {
-    const marca = partes.length > 1 ? `(${i + 1}/${partes.length})${NL}` : "";
-    const r = await fetchRetry(`https://api.telegram.org/bot${cfg.botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        chat_id: cfg.chatId,
-        text: (marca + partes[i]).slice(0, 4096),
-        disable_web_page_preview: true,
-      }),
-    });
-    // Consumir o corpo devolve o socket ao undici em vez de deixa-lo preso.
-    const result = await r.json();
-    if (!r.ok || !result.ok) throw new Error(`Telegram http ${r.status}: ${result.description || "envio recusado"}`);
-    log(`telegram http ${r.status} message_id=${result.result?.message_id} (parte ${i + 1}/${partes.length})`);
-  }
+  const cabeca = `🤖 codex · ${label.slice(0, 160)}${asked ? `${NL}↳ ${asked}` : ""}`;
+  surfaceMark(label, cwd, body, sessionId);
+  const short = (process.env.WMUX_SURFACE_ID || "").replace(/^surf-/, "").slice(0, 8);
+  const partes = finalAnswerParts(body, short);
+  const offline = await avisoPonte();
+  const activity = { surface: process.env.WMUX_SURFACE_ID, sessionId, kind: "completed", answerHash: finalAnswerHash(body), answerNext: 0, answerParts: partes.length };
+  await withActivityNotice(activity, async () => {
+    for (let i = 0; i < partes.length; i++) {
+      try {
+        const text = `${i === 0 ? `${cabeca}${NL}${NL}` : ""}${partes[i]}${i === partes.length - 1 ? offline : ""}`;
+        const result = await transport.sendMessage(text);
+        activity.answerNext = i + 1;
+        recordActivity({ ...activity, kind: "completed_pending" });
+        log(`telegram http ${result.status} message_id=${result.messageId} (parte ${i + 1}/${partes.length})`);
+      } catch (error) { activity.answerUncertain = error.deliveryUnknown === true; throw error; }
+    }
   });
 };
 

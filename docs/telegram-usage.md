@@ -20,6 +20,8 @@ Cada instrução entregue pelo Telegram tem um cartão atualizado com etapas sep
 
 Trabalho que já estava em andamento não é usado como prova de que uma mensagem nova foi recebida. Quando não existe evidência suficiente, o cartão permanece aguardando sinal.
 
+**Andamento → Última resposta** consulta a resposta final salva daquela conversa, mesmo se o terminal fechou ou o wmux estiver indisponível. Se a rede não confirmou a entrega, o painel informa isso e permite pedir a resposta explicitamente. Quando um hook falha, o monitor recupera respostas de turnos realmente concluídos no histórico local, sem repetir as partes já confirmadas.
+
 O acompanhamento consulta sinais locais a cada 15 segundos. Registra ferramentas concluídas como progresso, agrega avisos de etapas com intervalo de pelo menos dois minutos e avisa após dez minutos sem atividade observada durante um trabalho. Esse aviso não afirma que o agente travou: uma operação longa também pode produzir silêncio. Ausência de conexão com o wmux e terminal fechado são tratados separadamente.
 
 Pedidos de intervenção e término de turno atualizam os cartões. Os avisos já enviados pelos hooks não são repetidos pelo acompanhamento. Use os botões **Andamento**, **Interromper** e **Arquivos** no próprio cartão para agir sobre aquele agente.

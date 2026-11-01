@@ -12,7 +12,7 @@ function run(action, options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'telegram-bridge-test-'));
   try {
     mkdirSync(join(home, '.claude'), { recursive: true });
-    writeFileSync(join(home, '.claude/telegram.json'), JSON.stringify({ botToken: 'test', chatId: 123, requireTarget: true, openaiKey: 'fake', wmuxCli: join(home, 'wmux.mjs') }));
+    writeFileSync(join(home, '.claude/telegram.json'), JSON.stringify({ botToken: 'test', chatId: 123, requireTarget: true, openaiKey: 'fake', wmuxCli: join(home, 'wmux.mjs'), ...(options.localTranscription?{localTranscription:{python:'python-local',model:join(home,'model')}}:{}) }));
     writeFileSync(join(home, 'wmux.mjs'), '');
     writeFileSync(join(home, '.claude/telegram-surfaces.json'), JSON.stringify({
       aabbccdd: { surface: 'surf-aabbccdd-live', label: 'Atual', agent: options.agent || 'codex', cwd: home, sessionId: id, alias: 'principal', at: 10 },
@@ -37,20 +37,22 @@ function run(action, options = {}) {
       os.tmpdir = () => process.env.TEST_HOME;
       const opts = JSON.parse(process.env.TEST_OPTIONS);
       globalThis.testOptions = opts;
-      let refreshCount=0;
+      let refreshCount=0, lastPaste='',readCount=0;
       const record = (kind, data) => appendFileSync(process.env.TEST_HOME + '/events.jsonl', JSON.stringify({kind, ...data})+'\\n');
       childProcess.execFile = (exe, args, settings, callback) => {
+        if(exe==='python-local'){record('local-transcription',{args});callback(null,JSON.stringify({text:'s:aabbccdd execute o teste local'}),'');return;}
         const cmd = args.slice(1); record('wmux', {args:cmd});
         if (opts.fail === cmd[0]) { callback(new Error('test failure'), '', 'simulated failure'); return; }
         let data = {ok:true};
         if(cmd[0]==='list-workspaces')refreshCount++;
         if(opts.replaceOnDelivery && refreshCount>=2)opts.liveSessionId='33333333-3333-4333-8333-333333333333';
-        const state = {surfaceId:'surf-aabbccdd-live',state:opts.state || 'idle',sessionProvider:opts.agent || 'codex',sessionId:opts.liveSessionId || '${id}'};
+        const state = {surfaceId:'surf-aabbccdd-live',state:opts.state || 'idle',sessionProvider:opts.agent || 'codex',sessionId:opts.noSession ? undefined : opts.liveSessionId || '${id}'};
         if (cmd[0] === 'list-workspaces') data = {workspaces:[{id:'ws-1',cwd:process.env.TEST_HOME},{id:'ws-2',cwd:process.env.TEST_HOME}]};
         if (cmd[0] === 'list-surfaces') data = {surfaces:cmd.includes('ws-1') ? [{id:'surf-aabbccdd-live',type:'terminal'}] : (opts.openShell||opts.liveOther ? [{id:'surf-deadbeef-closed',type:'terminal'}] : [])};
         if (cmd[0] === 'agent-state') data = cmd.includes('--surface') ? {state:cmd.includes('surf-deadbeef-closed') ? {surfaceId:'surf-deadbeef-closed',state:'idle',sessionProvider:'claude',sessionId:'44444444-4444-4444-8444-444444444444'} : state} : {states:opts.noState ? [] : [state,...(opts.liveOther ? [{surfaceId:'surf-deadbeef-closed',state:'idle',sessionProvider:'claude',sessionId:'44444444-4444-4444-8444-444444444444'}] : [])]};
-        if (cmd[0] === 'read-screen') data = {text:opts.screen || ''};
-        if (cmd[0] === 'agent' && cmd[1] === 'list') data = {agents:[]};
+        if(cmd[0]==='send')lastPaste=cmd.at(-1);
+        if (cmd[0] === 'read-screen') {readCount++;data = {text:opts.clippedDraft ? '› '+lastPaste.split(' tg:')[0]+'\\nGPT-6.1-Sol' : opts.stuckDraft || opts.lateDraft && readCount>=2 ? '› '+lastPaste+'\\nGPT-6.1-Sol\\nWorking (esc to interrupt) · tab to queue message' : opts.screen || (cmd.includes('surf-11223344-new')?'OpenAI Codex\\n› Ask Codex':'')};}
+        if (cmd[0] === 'agent' && cmd[1] === 'list') data = {agents:opts.spawnExited ? [{agentId:'agent-test',surfaceId:'surf-11223344-new',status:'exited',exitCode:1}] : opts.managedCmd ? [{agentId:'managed',surfaceId:opts.managedSurface || 'surf-deadbeef-closed',status:'running',cmd:opts.managedCmd}] : []};
         if (cmd[0] === 'agent' && cmd[1] === 'spawn') data = {surfaceId:'surf-11223344-new',agentId:'agent-test'};
         callback(null, JSON.stringify(data), '');
       };
@@ -66,7 +68,7 @@ function run(action, options = {}) {
         if(opts.blockAfterReceipt && method==='sendMessage' && /Recebido pelo bot/.test(body.text||''))opts.state='blocked';
         if (method.startsWith('getFile')) return Response.json({ok:true,result:{file_path:'files/test.pdf',file_size:9}});
         if (url.includes('/file/bot')) return new Response(Buffer.from('%PDF-test'));
-        if (method === 'transcriptions') return Response.json({text:'s:aabbccdd execute o teste'});
+        if (method === 'transcriptions') return opts.invalidTranscriptionKey ? Response.json({error:{code:'invalid_api_key',message:'NEVER_ECHO_CREDENTIAL'}},{status:401}) : Response.json({text:'s:aabbccdd execute o teste'});
         return Response.json({ok:!opts.rejectApi,description:opts.rejectApi?'test rejection':undefined,result:{message_id:42}});
       };
     `);
@@ -122,6 +124,64 @@ test('manual Codex without state is identified from its current TUI', () => {
   assert.equal(r.ok, true);
   assert.match(messages(r).join(''), /principal/);
 });
+
+test('manual Codex stays visible when its shortcuts footer is absent', () => {
+  const r = run(`await bridge.handle(msg('/panes'))`, {noState:true,screen:'› Continue a tarefa\nGPT-6.1-Sol high · projeto'});
+  assert.equal(r.ok,true);
+  assert.match(messages(r).join(''),/principal/);
+});
+
+test('renderer outage still delivers audio to an exactly confirmed managed agent', () => {
+  const r=run(`await bridge.handle(msg('',{voice:{file_id:'audio'}}))`,{fail:'list-workspaces',noState:true,managedCmd:'codex',managedSurface:'surf-aabbccdd-live'});
+  assert.equal(r.ok,true);
+  assert.match(messages(r).join(''),/Ouvi/);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
+});
+
+test('renderer outage refuses an unconfirmed shell instead of trusting old metadata', () => {
+  const r=run(`await bridge.handle(msg('s:aabbccdd teste'))`,{fail:'list-workspaces',noState:true});
+  assert.match(r.error,/simulated failure/);
+  assert.equal(writes(r).length,0);
+});
+
+test('late-painted busy Codex draft gets only Enter after delayed verification', () => {
+  const r=run(`await bridge.handle(msg('s:aabbccdd teste'));const task=bridge.tracker.status()[0];await bridge.verifyDraftSubmission({surface:task.surface,agent:'codex'},task)`,{lateDraft:true,state:'working'});
+  assert.equal(r.ok,true);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send-key').length,2);
+});
+
+test('Claude limit screen becomes a blocked status and prevents a new instruction', () => {
+  const r=run(`await bridge.handle(msg('s:aabbccdd teste'))`,{agent:'claude',state:'working',screen:"You've hit your weekly limit · resets Nov 6, 1am\\nStop and wait for limit to reset"});
+  assert.match(r.error,/weekly limit/);
+  assert.equal(writes(r).length,0);
+});
+
+test('Codex draft retries only Enter after verifying the exact receipt marker', () => {
+  const r=run(`await bridge.handle(msg('s:aabbccdd teste'))`, {stuckDraft:true});
+  assert.equal(r.ok,true);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send-key').length,2);
+});
+
+test('clipped receipt marker still verifies the exact draft body and channel destination',()=>{
+  const r=run(`await bridge.handle(msg('s:aabbccdd corpo exato da instrucao'))`,{clippedDraft:true});
+  assert.equal(r.ok,true);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send-key').length,2);
+});
+
+test('a node process under .claude is not classified as a running Claude', () => {
+  const r=run(`await bridge.handle(msg('/panes'))`, {openShell:true,managedCmd:'node C:/Users/gabri/.claude/hooks/probe.cjs'});
+  assert.equal(r.ok,true);
+  assert.doesNotMatch(messages(r).join(''),/Antigo|deadbeef/);
+});
+
+test('resuming a CLI which exits immediately reports failure instead of success', () => {
+  const r=run(`await bridge.resumeArgument('codex '+id)`, {spawnExited:true,liveSessionId:'33333333-3333-4333-8333-333333333333'});
+  assert.match(r.error,/encerrou antes de ficar pronto/);
+  assert.doesNotMatch(messages(r).join(''),/Conversa retomada/);
+});
 test('busy Codex receives a multiline paste and Enter immediately', () => {
   const r = run(`await bridge.handle(msg('s:aabbccdd primeira linha\\nsegunda linha'))`, { state: 'working' });
   assert.equal(r.ok, true);
@@ -164,6 +224,22 @@ test('audio transcription follows the same verified submission path', () => {
   assert.equal(r.ok, true);
   assert.match(messages(r).join(''), /Ouvi:/);
   assert.equal(writes(r).at(-1).args[1], 'enter');
+});
+
+test('local audio uses the installed transcriber and never calls the OpenAI API',()=>{
+  const r=run(`await bridge.handle(msg('',{voice:{file_id:'audio'}}))`,{localTranscription:true});
+  assert.equal(r.ok,true);
+  assert.ok(r.events.some(e=>e.kind==='local-transcription'));
+  assert.equal(r.events.some(e=>e.method==='transcriptions'),false);
+  assert.match(writes(r)[0].args.at(-1),/execute o teste local/);
+});
+
+test('invalid transcription key is reported without echoing the provider body',()=>{
+  const r=run(`await bridge.handle(msg('',{voice:{file_id:'audio'}}))`,{invalidTranscriptionKey:true});
+  assert.equal(r.ok,true);
+  assert.match(messages(r).join(''),/chave OpenAI.*recusada/);
+  assert.doesNotMatch(messages(r).join(''),/NEVER_ECHO_CREDENTIAL/);
+  assert.equal(writes(r).length,0);
 });
 test('documents and video media download original bytes and deliver paths', () => {
   for (const attachment of [{document:{file_id:'doc',file_name:'../relatorio.xlsx'}},{video:{file_id:'video',file_name:'teste.mp4'}}]) {
@@ -225,6 +301,26 @@ test('panel selection routes ordinary text without an id', () => {
   const r=run(`await bridge.handle({callback_query:{id:'q',message:{chat:{id:123}},data:'ui:select:aabbccdd'}});await bridge.handle(msg('continue a tarefa'))`);
   assert.equal(r.ok,true);assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
   assert.match(writes(r)[0].args.at(-1),/^\x1b\[200~continue a tarefa/);
+});
+
+test('spoken alias preserves provider and session for verified delivery',()=>{
+  const r=run(`await bridge.handle(msg('principal execute o teste falado'))`);
+  assert.equal(r.ok,true);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
+  assert.match(writes(r)[0].args.at(-1),/execute o teste falado/);
+});
+
+test('audio destination captured before transcription does not follow a later selection change',()=>{
+  const r=run(`await bridge.handle({callback_query:{id:'q1',message:{chat:{id:123}},data:'ui:select:aabbccdd'}});const original=bridge.panel.selectedTarget();await bridge.handle({callback_query:{id:'q2',message:{chat:{id:123}},data:'ui:select:deadbeef'}});await bridge.handle({...msg('resposta da transcricao'),destinationCaptured:true,capturedSelection:original})`,{liveOther:true});
+  assert.equal(r.ok,true);
+  assert.equal(writes(r)[0].args[2],'surf-aabbccdd-live');
+});
+
+test('selecting a new agent survives first session metadata and routes the next message', () => {
+  const r=run(`const fs=await import('node:fs');const path=process.env.TEST_HOME+'/.claude/telegram-surfaces.json';const map=JSON.parse(fs.readFileSync(path,'utf8'));delete map.aabbccdd.sessionId;fs.writeFileSync(path,JSON.stringify(map));await bridge.handle({callback_query:{id:'q',message:{chat:{id:123}},data:'ui:select:aabbccdd'}});globalThis.testOptions.noSession=false;await bridge.handle(msg('proxima instrucao'))`,{noSession:true,screen:'OpenAI Codex\n› Ask Codex'});
+  assert.equal(r.ok,true);
+  assert.equal(writes(r).filter(e=>e.args[0]==='send').length,1);
+  assert.doesNotMatch(messages(r).at(-1),/Nao achei terminal/);
 });
 test('explicit reply overrides the sticky selected agent', () => {
   const r=run(`await bridge.handle({callback_query:{id:'q',message:{chat:{id:123}},data:'ui:select:aabbccdd'}});await bridge.handle(msg('continue',{reply_to_message:{text:'[s:deadbeef]'}}))`,{liveOther:true});

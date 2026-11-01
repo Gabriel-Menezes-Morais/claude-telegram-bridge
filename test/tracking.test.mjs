@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, basename } from 'node:path';
-import { createTaskTracker, recordActivity, withActivityNotice, formatTaskStatus } from '../src/tracking.mjs';
+import { createTaskTracker, recordActivity, withActivityNotice, formatTaskStatus, finalAnswerHash, finalAnswerParts } from '../src/tracking.mjs';
 
 const sid = '11111111-1111-4111-8111-111111111111';
 function fixture(options={}) {
@@ -22,6 +22,262 @@ function fixture(options={}) {
 const entries=f=>({[f.target.key]:f.target});
 const native=(f,state='working')=>[{surfaceId:f.target.surface,state,sessionId:sid,updatedAt:Date.parse('2026-11-01T12:00:00Z')}];
 
+test('genuine Codex completion recovers the full answer without native state or Stop hook',async()=>{
+  const f=fixture();try{
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    f.append({type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'Resposta final real.'}]}});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Resposta final real.'}});
+    await tracker.poll({entries:entries(f)});assert.equal(f.calls.length,0);
+    f.advance(20001);await tracker.poll({entries:entries(f)});
+    const messages=f.calls.filter(c=>c.method==='sendMessage');
+    assert.equal(messages.length,1);assert.match(messages[0].body.text,/Resposta final real\./);assert.match(messages[0].body.text,/\[s:aabbccdd\]/);
+    assert.equal(tracker.watchStatus(f.target.surface).phase,'completed');
+    assert.doesNotMatch(readFileSync(join(f.home,'.claude/telegram-tasks.json'),'utf8'),/Resposta final real/);
+    await f.create().poll({entries:entries(f)});assert.equal(f.calls.length,1);
+  }finally{f.cleanup()}
+});
+
+test('historical completions baseline without replay and assistant prose alone never completes',async()=>{
+  const f=fixture();try{
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Resposta histórica'}});
+    const tracker=f.create();await tracker.poll({entries:entries(f)});f.advance(30000);
+    f.append({type:'event_msg',payload:{type:'agent_message',message:'Ainda trabalhando'}});
+    await tracker.poll({entries:entries(f)});f.advance(30000);await tracker.poll({entries:entries(f)});
+    assert.equal(f.calls.filter(c=>c.method==='sendMessage'&&/Resposta histórica|Ainda trabalhando/.test(c.body.text)).length,0);
+  }finally{f.cleanup()}
+});
+
+test('upgrading legacy activity-only cursors baselines finals instead of replaying previously notified history',async()=>{
+  const f=fixture();try{
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Resposta de antes da atualização'}});
+    const path=join(f.home,'.claude/telegram-tasks.json'),stored=JSON.parse(readFileSync(path,'utf8'));
+    stored.version=1;writeFileSync(path,JSON.stringify(stored));
+    const upgraded=f.create();await upgraded.poll({entries:entries(f)});f.advance(30000);await upgraded.poll({entries:entries(f)});
+    assert.equal(f.calls.length,0);
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Resposta depois da atualização'}});
+    await upgraded.poll({entries:entries(f)});f.advance(20001);await upgraded.poll({entries:entries(f)});
+    assert.equal(f.calls.length,1);assert.match(f.calls[0].body.text,/depois da atualização/);
+  }finally{f.cleanup()}
+});
+
+test('recovered multipart finals resume only unacknowledged parts after restart',async()=>{
+  const f=fixture();try{
+    let sends=0, reject=true;
+    const api=async(method,body)=>{f.calls.push({method,body});if(method==='sendMessage'&&++sends===2&&reject)return {ok:false};return {ok:true,result:{message_id:f.calls.length}}};
+    const create=()=>createTaskTracker({home:f.home,api,getChatId:()=>123,now:()=>f.now});
+    const tracker=create();await tracker.poll({entries:entries(f)});
+    const body='Resposta completa '+('á😀'.repeat(4000));
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:body}});
+    await tracker.poll({entries:entries(f)});f.advance(20001);await tracker.poll({entries:entries(f)});
+    assert.equal(sends,2);const first=f.calls[0].body.text;
+    reject=false;await create().poll({entries:entries(f)});
+    assert.equal(f.calls.filter(c=>c.body.text===first).length,1);
+    assert.ok(f.calls.every(c=>c.body.text.length<=4096));
+    assert.doesNotMatch(readFileSync(join(f.home,'.claude/telegram-tasks.json'),'utf8'),/Resposta completa/);
+  }finally{f.cleanup()}
+});
+
+test('a receipt is completed when acceptance, assistant text and genuine completion arrive in one poll',async()=>{
+  const f=fixture();try{
+    const tracker=f.create(),r=await tracker.received(f.target);await tracker.submitted(r.id);
+    f.append({type:'event_msg',payload:{type:'user_message',message:r.marker}});
+    f.append({type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'Resposta do recibo'}]}});
+    f.append({type:'event_msg',payload:{type:'task_complete'}});
+    await tracker.poll({entries:entries(f)});
+    assert.equal(tracker.status()[0].phase,'completed');
+    f.advance(20001);await tracker.poll({entries:entries(f)});
+    assert.equal(f.calls.filter(c=>c.method==='sendMessage'&&/Resposta do recibo/.test(c.body.text)).length,1);
+  }finally{f.cleanup()}
+});
+
+test('a newly discovered session recovers a receipt final from its unique marker without replaying earlier history',async()=>{
+  const f=fixture();try{
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final histórico de outro turno'}});
+    const tracker=f.create(),r=await tracker.received({...f.target,sessionId:undefined});await tracker.submitted(r.id);
+    f.append({type:'event_msg',payload:{type:'user_message',message:r.marker}});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Resposta da sessão descoberta'}});
+    await tracker.poll({entries:entries(f)});f.advance(20001);await tracker.poll({entries:entries(f)});
+    assert.equal(tracker.status()[0].phase,'completed');
+    const messages=f.calls.filter(c=>c.method==='sendMessage'&&/Final histórico|Resposta da sessão/.test(c.body.text));
+    assert.equal(messages.length,1);assert.match(messages[0].body.text,/sessão descoberta/);
+  }finally{f.cleanup()}
+});
+
+test('Claude end_turn and Stop summary provide one final answer, while tool_use is intermediate',async()=>{
+  const f=fixture();try{
+    f.target.agent='claude';
+    const path=join(f.home,'.claude/projects/project',`${sid}.jsonl`);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,'');
+    const append=event=>appendFileSync(path,JSON.stringify({timestamp:new Date(f.now).toISOString(),...event})+'\n');
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    append({type:'assistant',message:{role:'assistant',stop_reason:'tool_use',content:[{type:'text',text:'Vou conferir.'}]}});
+    await tracker.poll({entries:entries(f)});f.advance(21000);await tracker.poll({entries:entries(f)});
+    assert.equal(f.calls.filter(c=>/Vou conferir/.test(c.body.text)).length,0);
+    append({type:'assistant',message:{role:'assistant',stop_reason:'end_turn',content:[{type:'text',text:'Resposta Claude completa.'}]}});
+    append({type:'system',subtype:'stop_hook_summary'});
+    await tracker.poll({entries:entries(f)});f.advance(20001);await tracker.poll({entries:entries(f)});
+    assert.equal(f.calls.filter(c=>/Resposta Claude completa/.test(c.body.text)).length,1);
+  }finally{f.cleanup()}
+});
+
+test('pending Stop delays recovery and a successful hashed hook prevents duplicates before and after restart',async()=>{
+  for(const timing of ['before','after']){
+    const f=fixture();try{
+      const tracker=f.create(),body='Final pelo hook',answerHash=finalAnswerHash(body);
+      await tracker.poll({entries:entries(f)});
+      const completion=()=>recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash,answerNext:1,answerParts:1,announced:true},{home:f.home,now:()=>f.now});
+      if(timing==='before')completion();
+      f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:body}});
+      recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed_pending',answerHash},{home:f.home,now:()=>f.now});
+      await tracker.poll({entries:entries(f)});f.advance(21000);await tracker.poll({entries:entries(f)});
+      assert.equal(f.calls.length,0);
+      if(timing==='after')completion();
+      await tracker.poll({entries:entries(f)});f.advance(30001);await f.create().poll({entries:entries(f)});
+      assert.equal(f.calls.length,0);
+    }finally{f.cleanup()}
+  }
+});
+
+test('a delayed successful hook only acknowledges its own final hash',async()=>{
+  const f=fixture();try{
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Primeira resposta'}});
+    await tracker.poll({entries:entries(f)});f.advance(1000);
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Segunda resposta'}});
+    await tracker.poll({entries:entries(f)});f.advance(1000);
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash:finalAnswerHash('Primeira resposta'),answerNext:1,answerParts:1,announced:true},{home:f.home,now:()=>f.now});
+    await tracker.poll({entries:entries(f)});f.advance(20001);await tracker.poll({entries:entries(f)});
+    assert.deepEqual(f.calls.map(c=>c.body.text),finalAnswerParts('Segunda resposta',f.target.key));
+  }finally{f.cleanup()}
+});
+
+test('a previous-turn completion hook cannot finish the next accepted receipt',async()=>{
+  const f=fixture();try{
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Turno anterior'}});
+    await tracker.poll({entries:entries(f)});f.advance(1000);
+    const receipt=await tracker.received(f.target);await tracker.submitted(receipt.id);
+    f.append({type:'event_msg',payload:{type:'user_message',message:receipt.marker}});
+    f.append({type:'event_msg',payload:{type:'agent_reasoning',text:'trabalhando no segundo turno'}});
+    await tracker.poll({entries:entries(f)});f.advance(1000);
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash:finalAnswerHash('Turno anterior'),announced:true},{home:f.home,now:()=>f.now});
+    await tracker.poll({entries:entries(f)});
+    assert.equal(tracker.status()[0].phase,'processing');assert.equal(tracker.watchStatus(f.target.surface).phase,'processing');
+  }finally{f.cleanup()}
+});
+
+test('wmux offline polling recovers proven finals and acknowledges hooks without inventing liveness',async()=>{
+  const f=fixture();try{
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final com renderer offline'}});
+    await tracker.poll({offline:true});f.advance(20001);await tracker.poll({offline:true});
+    assert.deepEqual(f.calls.map(c=>c.body.text),finalAnswerParts('Final com renderer offline',f.target.key));
+    assert.equal(tracker.watchStatus(f.target.surface).offline,true);
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final já entregue pelo hook'}});
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash:finalAnswerHash('Final já entregue pelo hook'),announced:true},{home:f.home,now:()=>f.now});
+    await tracker.poll({offline:true});f.advance(20001);await f.create().poll({offline:true});
+    assert.equal(f.calls.length,1);
+    await tracker.poll({entries:{}});assert.equal(tracker.watchStatus(f.target.surface).phase,'closed');
+    await tracker.poll({offline:true});assert.equal(tracker.watchStatus(f.target.surface).phase,'closed');
+  }finally{f.cleanup()}
+});
+
+test('explicit latest-answer reads remain bound, include acknowledged and uncertain finals, and work offline or closed',async()=>{
+  const f=fixture();try{
+    const tracker=f.create(),receipt=await tracker.received(f.target);await tracker.submitted(receipt.id);
+    f.append({type:'event_msg',payload:{type:'user_message',message:receipt.marker}});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final conhecido'}});
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash:finalAnswerHash('Final conhecido'),announced:true},{home:f.home,now:()=>f.now});
+    await tracker.poll({entries:entries(f)});
+    const token=tracker.watchStatus(f.target.surface).actionId;
+    assert.equal(tracker.readFinalAnswer(f.target.key,receipt.id).body,'Final conhecido');
+    assert.equal(tracker.readFinalAnswer(f.target.key,token).sessionId,sid);
+    assert.equal(tracker.readFinalAnswer(f.target.key,'ffffffffffff'),null);
+    f.advance(1);f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final incerto recuperável'}});
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash:finalAnswerHash('Final incerto recuperável'),answerUncertain:true,announced:false},{home:f.home,now:()=>f.now});
+    await tracker.poll({offline:true});
+    assert.equal(tracker.readFinalAnswer(f.target.key,token).answerUncertain,true);
+    await tracker.poll({entries:{}});
+    assert.equal(tracker.readFinalAnswer(f.target.key,token).body,'Final incerto recuperável');
+    f.target.agent='claude';f.target.sessionId='22222222-2222-4222-8222-222222222222';
+    await tracker.poll({entries:entries(f)});
+    assert.equal(tracker.readFinalAnswer(f.target.key,token),null);
+    assert.equal(tracker.readFinalAnswer(f.target.key,receipt.id).body,'Final incerto recuperável');
+  }finally{f.cleanup()}
+});
+
+test('explicit final retrieval can read acknowledged historical output without enqueueing or exposing intermediate text',async()=>{
+  const f=fixture();try{
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final histórico solicitado'}});
+    f.append({type:'event_msg',payload:{type:'agent_message',message:'Mensagem intermediária atual'}});
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    const final=tracker.readFinalAnswer(f.target.key);
+    assert.equal(final.body,'Final histórico solicitado');assert.equal(f.calls.length,0);
+    assert.doesNotMatch(readFileSync(join(f.home,'.claude/telegram-tasks.json'),'utf8'),/Final histórico solicitado|Mensagem intermediária/);
+  }finally{f.cleanup()}
+});
+
+test('failed partial hooks resume their acknowledged prefix using shared chunks and monotonic checkpoints',async()=>{
+  const f=fixture();try{
+    const tracker=f.create(),body='Prefixo '+('á😀'.repeat(4000)),answerHash=finalAnswerHash(body),parts=finalAnswerParts(body,f.target.key);
+    await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:body}});
+    for(const answerNext of [2,1])recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed_pending',answerHash,answerNext,answerParts:parts.length},{home:f.home,now:()=>f.now});
+    await tracker.poll({entries:entries(f)});f.advance(30001);await f.create().poll({entries:entries(f)});
+    assert.deepEqual(f.calls.map(c=>c.body.text),parts.slice(2));
+  }finally{f.cleanup()}
+});
+
+test('ambiguous hook delivery is explicit and is never blindly resent after restart',async()=>{
+  const f=fixture();try{
+    const tracker=f.create(),body='Entrega incerta',answerHash=finalAnswerHash(body);
+    await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:body}});
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'completed',answerHash,answerUncertain:true,announced:false},{home:f.home,now:()=>f.now});
+    await tracker.poll({entries:entries(f)});f.advance(40000);const restarted=f.create();await restarted.poll({entries:entries(f)});
+    assert.equal(f.calls.length,0);assert.equal(restarted.watchStatus(f.target.surface).answerUncertain,true);
+  }finally{f.cleanup()}
+});
+
+test('uncertain fallback HTTP outcomes are persisted and not blindly resent',async()=>{
+  const f=fixture();try{
+    let sends=0;
+    const api=async()=>{sends++;throw Object.assign(Error('response lost'),{deliveryUnknown:true})};
+    const create=()=>createTaskTracker({home:f.home,api,getChatId:()=>123,now:()=>f.now});
+    const tracker=create();await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final incerto'}});
+    await tracker.poll({entries:entries(f)});f.advance(20001);await tracker.poll({entries:entries(f)});
+    const restarted=create();await restarted.poll({entries:entries(f)});
+    assert.equal(sends,1);assert.equal(restarted.watchStatus(f.target.surface).answerUncertain,true);
+  }finally{f.cleanup()}
+});
+
+test('large final records are recovered in full without splitting surrogate pairs or persisting bodies',async()=>{
+  const f=fixture();try{
+    const tracker=f.create(),body='Texto integral '+('á😀'.repeat(90000));
+    await tracker.poll({entries:entries(f)});
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:body}});
+    await tracker.poll({entries:entries(f)});f.advance(20001);await f.create().poll({entries:entries(f)});
+    const parts=f.calls.map(c=>c.body.text);
+    assert.deepEqual(parts,finalAnswerParts(body,f.target.key));
+    assert.ok(parts.every(part=>part.length<=4096&&!/[\uD800-\uDBFF]\n/.test(part)));
+    assert.doesNotMatch(readFileSync(join(f.home,'.claude/telegram-tasks.json'),'utf8'),/Texto integral/);
+    assert.equal(finalAnswerHash('a\r\nb '),finalAnswerHash(' a\nb'));
+    assert.deepEqual(finalAnswerParts('fora do wmux',''),['fora do wmux']);
+  }finally{f.cleanup()}
+});
+
+test('replacing the provider clears a pending answer and offline watch status retains cwd',async()=>{
+  const f=fixture();try{
+    const tracker=f.create();await tracker.poll({entries:entries(f)});
+    assert.equal(tracker.watchStatus()[0].cwd,f.home);
+    f.append({type:'event_msg',payload:{type:'task_complete',last_agent_message:'Final da sessão anterior'}});
+    await tracker.poll({entries:entries(f)});f.advance(20001);
+    await tracker.poll({entries:{[f.target.key]:{...f.target,agent:'claude',sessionId:undefined}}});
+    assert.equal(f.calls.length,0);assert.equal(tracker.watchStatus(f.target.surface).sessionId,undefined);
+  }finally{f.cleanup()}
+});
+
 test('receipt progresses received to sent but an already-working native state is not acceptance',async()=>{
   const f=fixture();try{
     const tracker=f.create(),receipt=await tracker.received(f.target);
@@ -33,6 +289,33 @@ test('receipt progresses received to sent but an already-working native state is
     assert.match(formatTaskStatus(tracker.status()[0]),/aguardando sinal/i);
     assert.equal(f.calls[0].method,'sendMessage');
     assert.ok(f.calls[0].body.reply_markup.inline_keyboard.flat().some(b=>b.callback_data===`tr:status:aabbccdd:${receipt.id}`));
+  }finally{f.cleanup()}
+});
+
+test('overlapping receipt creation, polling and submission serialize one card creation',async()=>{
+  const f=fixture();try{
+    const calls=[];let release;
+    const api=async(method,body)=>{calls.push({method,body});if(method==='sendMessage'&&calls.length===1)return new Promise(resolve=>{release=()=>resolve({ok:true,result:{message_id:41}})});return {ok:true,result:{message_id:41}}};
+    const tracker=createTaskTracker({home:f.home,api,getChatId:()=>123,now:()=>f.now});
+    const received=tracker.received(f.target);await new Promise(resolve=>setImmediate(resolve));
+    const id=tracker.status()[0].id;
+    const polled=tracker.poll({entries:entries(f)}),submitted=tracker.submitted(id);
+    await new Promise(resolve=>setImmediate(resolve));release();await Promise.all([received,polled,submitted]);
+    assert.equal(calls.filter(call=>call.method==='sendMessage').length,1);
+    assert.ok(calls.some(call=>call.method==='editMessageText'&&/aguardando sinal/.test(call.body.text)));
+    assert.equal(tracker.status()[0].messageId,41);
+  }finally{f.cleanup()}
+});
+
+test('an uncertain initial card creation is not automatically posted again after polling or restart',async()=>{
+  const f=fixture();try{
+    let creates=0;
+    const api=async()=>{creates++;throw Object.assign(Error('HTTP result lost'),{deliveryUnknown:true})};
+    const create=()=>createTaskTracker({home:f.home,api,getChatId:()=>123,now:()=>f.now});
+    const tracker=create(),receipt=await tracker.received(f.target);await tracker.submitted(receipt.id);
+    await tracker.poll({entries:entries(f)});const restarted=create();await restarted.poll({entries:entries(f)});
+    assert.equal(creates,1);assert.equal(restarted.status()[0].cardUncertain,true);
+    assert.match(formatTaskStatus(restarted.status()[0]),/aguardando sinal/);
   }finally{f.cleanup()}
 });
 test('a matching Codex user marker plus subsequent assistant activity proves processing',async()=>{
@@ -87,6 +370,27 @@ test('failed existing notifier permits one fallback intervention alert',async()=
     await tracker.poll({entries:entries(f),states:native(f,'blocked')});
     await tracker.poll({entries:entries(f),states:native(f,'blocked')});
     assert.equal(f.calls.filter(c=>c.method==='sendMessage'&&/interven|permiss/i.test(c.body.text)).length,1);
+  }finally{f.cleanup()}
+});
+
+test('native quota reason blocks matching receipts, survives late hooks, alerts once and clears when work resumes',async()=>{
+  const f=fixture();try{
+    f.target.agent='claude';
+    const tracker=f.create(),receipt=await tracker.received(f.target);await tracker.submitted(receipt.id);
+    const reason='Limite semanal do Claude atingido. Reinicio informado pelo terminal: Nov 6, 1am (America/Sao_Paulo).';
+    const blocked=[{...native(f,'blocked')[0],reason}];
+    await tracker.poll({entries:entries(f),states:blocked});
+    assert.equal(tracker.status()[0].phase,'blocked');assert.equal(tracker.status()[0].reason,reason);
+    assert.equal(tracker.watchStatus(f.target.surface).reason,reason);
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'accepted',markers:[receipt.marker]},{home:f.home,now:()=>f.now});
+    recordActivity({surface:f.target.surface,sessionId:sid,kind:'progress',tool:'LateHook'},{home:f.home,now:()=>f.now});
+    f.advance(30000);await tracker.poll({entries:entries(f),states:blocked});await tracker.poll({offline:true});
+    assert.equal(tracker.status()[0].phase,'blocked');assert.equal(tracker.status()[0].reason,reason);
+    assert.equal(tracker.watchStatus(f.target.surface).phase,'blocked');
+    const notices=f.calls.filter(call=>call.method==='sendMessage'&&call.body.text.includes(reason));assert.equal(notices.length,1);
+    await tracker.poll({entries:entries(f),states:native(f,'working')});
+    assert.equal(tracker.watchStatus(f.target.surface).reason,undefined);
+    assert.equal(tracker.status()[0].reason,undefined);assert.equal(tracker.status()[0].phase,'processing');
   }finally{f.cleanup()}
 });
 test('inactivity alert is once per quiet episode and only after observable processing',async()=>{

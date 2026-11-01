@@ -12,7 +12,7 @@ const textContent = content => typeof content === 'string' ? content : Array.isA
   ? content.filter(x => x && ['text', 'input_text'].includes(x.type)).map(x => x.text || '').join(' ') : '';
 
 function meaningfulTitle(text) {
-  const value = typeof text === 'string' ? text.trim() : '';
+  const value = typeof text === 'string' ? text.split(/\s*\[Canal Telegram s:[a-f0-9]{8}\b/i)[0].trim() : '';
   if (!value || /^(?:#\s*AGENTS\.md\s+instructions|<environment_context>|<user_instructions>|<permissions instructions>|<INSTRUCTIONS>|<system-reminder>|This session is being continued|Caveat:)/i.test(value)) return '';
   return value.replace(/\s+/g, ' ').slice(0, 140);
 }

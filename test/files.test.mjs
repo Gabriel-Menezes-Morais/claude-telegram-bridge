@@ -128,3 +128,106 @@ test("CLI help requires no configuration or credentials", () => {
   const result = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8", windowsHide: true, env: { ...process.env, CLAUDE_TG_CONFIG: "Z:/does-not-exist.json" } });
   assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /--caption/);assert.match(result.stdout, /--surface/);
 });
+
+const reset = () => Object.assign(new Error('connection reset'), { code: 'ECONNRESET' });
+
+test('read-only getFile retries reset before headers and while consuming JSON', async () => {
+  await temporary(async root => {
+    let metadataCalls = 0;
+    const bytes = Buffer.from([80, 75, 3, 4, 255, 0]);
+    const path = await downloadFile(cfg, 'xlsx-id', { directory: root, fileName: 'planilha.xlsx', fetchImpl: async url => {
+      if (!url.includes('getFile')) return new Response(bytes);
+      metadataCalls++;
+      if (metadataCalls === 1) throw Object.assign(new TypeError('fetch failed'), { cause: reset() });
+      if (metadataCalls === 2) return { ok: true, status: 200, json: async () => { throw reset(); } };
+      return json({ ok: true, result: { file_path: 'documents/sheet.xlsx' } });
+    } });
+    assert.equal(metadataCalls, 3);
+    assert.deepEqual(await readFile(path), bytes);
+  });
+});
+
+test('binary GET retries header and streamed resets, removing partial bytes before retry', async () => {
+  await temporary(async root => {
+    let downloads = 0, metadataCalls = 0;
+    const bytes = Buffer.from([0, 255, 80, 75, 128, 10]);
+    const path = await downloadFile(cfg, 'xlsx-id', { directory: root, fileName: 'dados.xlsx', fetchImpl: async url => {
+      if (url.includes('getFile')) { metadataCalls++; return json({ ok: true, result: { file_path: 'documents/sheet.xlsx' } }); }
+      downloads++;
+      if (downloads === 1) throw Object.assign(new TypeError('fetch failed'), { cause: reset() });
+      if (downloads === 2) {
+        let chunks = 0;
+        return new Response(new ReadableStream({ pull(controller) {
+          if (!chunks++) controller.enqueue(Uint8Array.from([1, 2, 3]));
+          else controller.error(reset());
+        } }));
+      }
+      return new Response(bytes);
+    } });
+    assert.equal(metadataCalls, 1); assert.equal(downloads, 3);
+    assert.deepEqual(await readFile(path), bytes);
+    assert.deepEqual(await readdir(root), ['dados.xlsx']);
+  });
+});
+
+test('transient HTTP errors retry and Telegram retry_after delays are respected', async () => {
+  await temporary(async root => {
+    let metadataCalls = 0, downloads = 0, throttledAt = 0, resumedAt = 0;
+    const path = await downloadFile(cfg, 'id', { directory: root, fetchImpl: async url => {
+      if (url.includes('getFile')) {
+        metadataCalls++;
+        if (metadataCalls === 1) { throttledAt = Date.now(); return json({ ok: false, error_code: 429, parameters: { retry_after: 1 } }, 429); }
+        resumedAt = Date.now(); return json({ ok: true, result: { file_path: 'doc.pdf' } });
+      }
+      if (++downloads === 1) return new Response('temporary failure', { status: 503 });
+      return new Response('complete bytes');
+    } });
+    assert.equal(metadataCalls, 2); assert.equal(downloads, 2);
+    assert.ok(resumedAt - throttledAt >= 950);
+    assert.equal(await readFile(path, 'utf8'), 'complete bytes');
+  });
+});
+
+test('denials, malformed metadata and invalid file paths are not blindly retried', async () => {
+  await temporary(async root => {
+    for (const response of [json({ ok: false, description: 'Forbidden' }, 403), new Response('invalid json'), json({ ok: true, result: { file_path: '../secret.xlsx' } }), json({ ok: true, result: {} })]) {
+      let calls = 0;
+      await assert.rejects(downloadFile(cfg, 'id', { directory: root, fetchImpl: async () => { calls++; return response; } }));
+      assert.equal(calls, 1);
+    }
+    let downloads = 0;
+    await assert.rejects(downloadFile(cfg, 'id', { directory: root, fetchImpl: async url => {
+      if (url.includes('getFile')) return json({ ok: true, result: { file_path: 'doc.pdf' } });
+      downloads++; return new Response('denied', { status: 403 });
+    } }));
+    assert.equal(downloads, 1); assert.deepEqual(await readdir(root), []);
+  });
+});
+
+test('repeated binary reset has a bounded attempt count and leaves no partial file', async () => {
+  await temporary(async root => {
+    let calls = 0;
+    await assert.rejects(downloadFile(cfg, 'id', { directory: root, fetchImpl: async url => {
+      if (url.includes('getFile')) return json({ ok: true, result: { file_path: 'doc.pdf' } });
+      calls++; throw reset();
+    } }));
+    assert.equal(calls, 3); assert.deepEqual(await readdir(root), []);
+  });
+});
+
+test('metadata JSON consumption is inside the bounded read deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let calls = 0;
+  const result = downloadFile(cfg, 'id', { directory: tmpdir(), fetchImpl: async () => {
+    calls++; return { ok: true, status: 200, json: () => new Promise(() => {}) };
+  } }).then(value => ({ value }), error => ({ error }));
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(10_000);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(250 * attempt);
+  }
+  const finished = await result;
+  assert.match(finished.error.message, /Prazo de leitura/);
+  assert.equal(calls, 3);
+});
